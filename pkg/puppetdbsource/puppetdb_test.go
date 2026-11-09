@@ -21,6 +21,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"math/big"
@@ -29,6 +30,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,6 +45,8 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
+
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/processor/lookupprocessor/lookupsource"
 )
 
 // fixtureFacts is the fact selection the testdata/puppetdb fixtures were
@@ -86,8 +90,23 @@ func (s *puppetDBServer) fail(status int, body string) {
 func (s *puppetDBServer) recover() { s.status.Store(0) }
 
 // puppetDBHandler answers /pdb/query/v4/inventory from the recorded pages of
-// one server, keyed by offset. Pages were captured with limit 20.
+// one server, which were captured with limit 20 and together hold the whole
+// inventory in certname order. It applies the certname clauses of a query
+// filter and then limit and offset, so bulk paging and on-demand host queries
+// both read the same fixtures.
 func puppetDBHandler(s *puppetDBServer, server string) http.Handler {
+	var rows []map[string]any
+	for _, offset := range []string{"0", "20", "40"} {
+		data, err := os.ReadFile(filepath.Join("testdata", "puppetdb", server+"-offset"+offset+".json"))
+		if err != nil {
+			panic(err)
+		}
+		var page []map[string]any
+		if err := json.Unmarshal(data, &page); err != nil {
+			panic(err)
+		}
+		rows = append(rows, page...)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.requests = append(s.requests, r.URL.Query())
@@ -102,14 +121,46 @@ func puppetDBHandler(s *puppetDBServer, server string) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		offset := r.URL.Query().Get("offset")
-		data, err := os.ReadFile(filepath.Join("testdata", "puppetdb", server+"-offset"+offset+".json"))
-		if err != nil {
-			_, _ = w.Write([]byte("[]"))
+		var q []any
+		if err := json.Unmarshal([]byte(r.URL.Query().Get("query")), &q); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		_, _ = w.Write(data)
+		out := []map[string]any{}
+		for _, row := range rows {
+			if len(q) < 3 || matchClause(q[2], row["certname"].(string)) {
+				out = append(out, row)
+			}
+		}
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		out = out[min(offset, len(out)):]
+		if limit, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil {
+			out = out[:min(limit, len(out))]
+		}
+		_ = json.NewEncoder(w).Encode(out)
 	})
+}
+
+// matchClause evaluates the parts of a PuppetDB AST filter the source builds:
+// and, plus = and ~ on certname. Clauses on other fields match every row.
+func matchClause(clause any, certname string) bool {
+	c := clause.([]any)
+	switch {
+	case c[0] == "and":
+		for _, sub := range c[1:] {
+			if !matchClause(sub, certname) {
+				return false
+			}
+		}
+		return true
+	case c[1] != "certname":
+		return true
+	case c[0] == "=":
+		return certname == c[2]
+	case c[0] == "~":
+		return regexp.MustCompile(c[2].(string)).MatchString(certname)
+	}
+	panic(fmt.Sprintf("unsupported clause %v", c))
 }
 
 func newPuppetDBServer(t *testing.T, server string) *puppetDBServer {
@@ -160,6 +211,13 @@ func TestPuppetDBConfigValidate(t *testing.T) {
 		{name: "negative page_size", mutate: func(c *Config) { c.PageSize = -1 }, err: errNegative},
 		{name: "negative max_nodes", mutate: func(c *Config) { c.MaxNodes = -1 }, err: errNegative},
 		{name: "negative reload_interval", mutate: func(c *Config) { c.ReloadInterval = -time.Second }, err: errNegative},
+		{name: "negative lookup_timeout", mutate: func(c *Config) { c.LookupTimeout = -time.Second }, err: errNegative},
+		{name: "on_demand mode", mutate: func(c *Config) { c.Mode = modeOnDemand }},
+		{name: "bulk mode", mutate: func(c *Config) { c.Mode = modeBulk }},
+		{name: "unknown mode", mutate: func(c *Config) { c.Mode = "query" }, err: errInvalidMode},
+		{name: "on_demand cache without a size", mutate: func(c *Config) {
+			c.Cache = lookupsource.CacheConfig{Enabled: true}
+		}, err: errInvalidCache},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -182,7 +240,7 @@ func TestPuppetDBLoadAcrossServers(t *testing.T) {
 	for _, server := range []string{"pdb8", "ovx8", "ovx9", "ovx9tls"} {
 		t.Run(server, func(t *testing.T) {
 			s := newPuppetDBServer(t, server)
-			src, _ := newTestSource(t, &Config{Endpoint: s.URL, Facts: fixtureFacts(), PageSize: 20})
+			src, _ := newTestSource(t, &Config{Mode: modeBulk, Endpoint: s.URL, Facts: fixtureFacts(), PageSize: 20})
 
 			require.NoError(t, src.load(context.Background()))
 
@@ -212,7 +270,7 @@ func TestPuppetDBLoadAcrossServers(t *testing.T) {
 func TestPuppetDBQueryFilterIsAnded(t *testing.T) {
 	s := newPuppetDBServer(t, "ovx9")
 	src, _ := newTestSource(t, &Config{
-		Endpoint: s.URL, Facts: fixtureFacts(), PageSize: 20,
+		Mode: modeBulk, Endpoint: s.URL, Facts: fixtureFacts(), PageSize: 20,
 		Query: `["=", "environment", "production"]`,
 	})
 	require.NoError(t, src.load(context.Background()))
@@ -229,7 +287,7 @@ func TestPuppetDBDefaultsAndEndpointPath(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	src, _ := newTestSource(t, &Config{Endpoint: srv.URL + "/", Facts: fixtureFacts()})
+	src, _ := newTestSource(t, &Config{Mode: modeBulk, Endpoint: srv.URL + "/", Facts: fixtureFacts()})
 	require.NoError(t, src.load(context.Background()))
 	require.Equal(t, "/pdb/query/v4/inventory", gotPath, "a trailing slash on the endpoint must not double up")
 	require.Equal(t, strconv.Itoa(defaultPageSize), gotLimit)
@@ -237,7 +295,7 @@ func TestPuppetDBDefaultsAndEndpointPath(t *testing.T) {
 
 func TestPuppetDBLookupBeforeLoadAndMiss(t *testing.T) {
 	s := newPuppetDBServer(t, "ovx9")
-	src, _ := newTestSource(t, &Config{Endpoint: s.URL, Facts: fixtureFacts(), PageSize: 20})
+	src, _ := newTestSource(t, &Config{Mode: modeBulk, Endpoint: s.URL, Facts: fixtureFacts(), PageSize: 20})
 
 	_, found, err := src.Lookup(context.Background(), "web01.example.com")
 	require.ErrorIs(t, err, errNotLoaded)
@@ -250,7 +308,7 @@ func TestPuppetDBLookupBeforeLoadAndMiss(t *testing.T) {
 
 func TestPuppetDBShortHostname(t *testing.T) {
 	s := newPuppetDBServer(t, "ovx9")
-	src, logs := newTestSource(t, &Config{Endpoint: s.URL, Facts: fixtureFacts(), PageSize: 20, MatchShortHostname: true})
+	src, logs := newTestSource(t, &Config{Mode: modeBulk, Endpoint: s.URL, Facts: fixtureFacts(), PageSize: 20, MatchShortHostname: true})
 	require.NoError(t, src.load(context.Background()))
 
 	got := mustLookup(t, src, "db01")
@@ -278,7 +336,7 @@ func TestPuppetDBValueCoercion(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	src, _ := newTestSource(t, &Config{Endpoint: srv.URL, Facts: Facts{
+	src, _ := newTestSource(t, &Config{Mode: modeBulk, Endpoint: srv.URL, Facts: Facts{
 		"facts.big": "big", "facts.ratio": "ratio", "facts.os": "os", "facts.list": "list", "facts.off": "off", "facts.text": "text",
 	}})
 	require.NoError(t, src.load(context.Background()))
@@ -310,7 +368,7 @@ func TestPuppetDBFailedReloadKeepsLastGoodIndex(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newPuppetDBServer(t, "ovx9")
-			src, _ := newTestSource(t, &Config{Endpoint: s.URL, Facts: fixtureFacts(), PageSize: 20})
+			src, _ := newTestSource(t, &Config{Mode: modeBulk, Endpoint: s.URL, Facts: fixtureFacts(), PageSize: 20})
 			require.NoError(t, src.load(context.Background()))
 
 			s.fail(tc.status, tc.body)
@@ -329,7 +387,7 @@ func TestPuppetDBFailedReloadKeepsLastGoodIndex(t *testing.T) {
 
 func TestPuppetDBMaxNodes(t *testing.T) {
 	s := newPuppetDBServer(t, "ovx9")
-	src, _ := newTestSource(t, &Config{Endpoint: s.URL, Facts: fixtureFacts(), PageSize: 20, MaxNodes: 30})
+	src, _ := newTestSource(t, &Config{Mode: modeBulk, Endpoint: s.URL, Facts: fixtureFacts(), PageSize: 20, MaxNodes: 30})
 
 	err := src.load(context.Background())
 	require.ErrorIs(t, err, errTooManyNodes)
@@ -344,7 +402,7 @@ func TestPuppetDBResponseSizeLimit(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	src, _ := newTestSource(t, &Config{Endpoint: srv.URL, Facts: Facts{"facts.text": "text"}})
+	src, _ := newTestSource(t, &Config{Mode: modeBulk, Endpoint: srv.URL, Facts: Facts{"facts.text": "text"}})
 	src.maxPageBytes = 1024
 	err := src.load(context.Background())
 	require.ErrorIs(t, err, errPageTooLarge)
@@ -360,7 +418,7 @@ func TestPuppetDBLoadHonorsContext(t *testing.T) {
 	}))
 	t.Cleanup(func() { close(release); srv.Close() })
 
-	src, _ := newTestSource(t, &Config{Endpoint: srv.URL, Facts: fixtureFacts()})
+	src, _ := newTestSource(t, &Config{Mode: modeBulk, Endpoint: srv.URL, Facts: fixtureFacts()})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- src.load(ctx) }()
@@ -388,14 +446,14 @@ func TestPuppetDBTimeout(t *testing.T) {
 	}))
 	t.Cleanup(func() { close(release); srv.Close() })
 
-	src, _ := newTestSource(t, &Config{Endpoint: srv.URL, Facts: fixtureFacts(), Timeout: 50 * time.Millisecond})
+	src, _ := newTestSource(t, &Config{Mode: modeBulk, Endpoint: srv.URL, Facts: fixtureFacts(), Timeout: 50 * time.Millisecond})
 	err := src.load(context.Background())
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "Client.Timeout")
 }
 
 func TestPuppetDBUnreachable(t *testing.T) {
-	src, _ := newTestSource(t, &Config{Endpoint: "http://127.0.0.1:1", Facts: fixtureFacts()})
+	src, _ := newTestSource(t, &Config{Mode: modeBulk, Endpoint: "http://127.0.0.1:1", Facts: fixtureFacts()})
 	require.Error(t, src.load(context.Background()))
 }
 
@@ -408,7 +466,7 @@ func TestNewPuppetDBSourceBadTLS(t *testing.T) {
 }
 
 func TestNewPuppetDBSourceBadQuery(t *testing.T) {
-	_, err := newPuppetDB(&Config{Endpoint: "http://puppetdb:8080", Facts: fixtureFacts(), Query: "not json"}, zap.NewNop())
+	_, err := newPuppetDB(&Config{Mode: modeBulk, Endpoint: "http://puppetdb:8080", Facts: fixtureFacts(), Query: "not json"}, zap.NewNop())
 	require.Error(t, err)
 }
 
@@ -441,19 +499,19 @@ func TestPuppetDBMutualTLS(t *testing.T) {
 	}
 
 	t.Run("allowlisted client cert", func(t *testing.T) {
-		src, _ := newTestSource(t, &Config{Endpoint: srv.URL, TLS: tlsFor("collector"), Facts: Facts{"facts.os.family": "os"}})
+		src, _ := newTestSource(t, &Config{Mode: modeBulk, Endpoint: srv.URL, TLS: tlsFor("collector"), Facts: Facts{"facts.os.family": "os"}})
 		require.NoError(t, src.load(context.Background()))
 		got := mustLookup(t, src, "a.example.com")
 		require.Equal(t, "RedHat", got["os"])
 	})
 	t.Run("cert not on allowlist", func(t *testing.T) {
-		src, _ := newTestSource(t, &Config{Endpoint: srv.URL, TLS: tlsFor("stranger"), Facts: Facts{"facts.os.family": "os"}})
+		src, _ := newTestSource(t, &Config{Mode: modeBulk, Endpoint: srv.URL, TLS: tlsFor("stranger"), Facts: Facts{"facts.os.family": "os"}})
 		err := src.load(context.Background())
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "certificate-allowlist")
 	})
 	t.Run("no client cert", func(t *testing.T) {
-		src, _ := newTestSource(t, &Config{Endpoint: srv.URL, TLS: tlsFor(""), Facts: Facts{"facts.os.family": "os"}})
+		src, _ := newTestSource(t, &Config{Mode: modeBulk, Endpoint: srv.URL, TLS: tlsFor(""), Facts: Facts{"facts.os.family": "os"}})
 		require.Error(t, src.load(context.Background()))
 	})
 	t.Run("server_name_override for a certname-only server cert", func(t *testing.T) {
@@ -462,7 +520,7 @@ func TestPuppetDBMutualTLS(t *testing.T) {
 		u, err := url.Parse(srv.URL)
 		require.NoError(t, err)
 		u.Host = "localhost:" + u.Port()
-		src, _ := newTestSource(t, &Config{Endpoint: u.String(), TLS: c, Facts: Facts{"facts.os.family": "os"}})
+		src, _ := newTestSource(t, &Config{Mode: modeBulk, Endpoint: u.String(), TLS: c, Facts: Facts{"facts.os.family": "os"}})
 		require.NoError(t, src.load(context.Background()))
 	})
 }
@@ -568,7 +626,7 @@ func (p *testPKI) clientFiles(t *testing.T, cn string) (string, string) {
 }
 
 func TestPuppetDBBadEndpointURL(t *testing.T) {
-	src, _ := newTestSource(t, &Config{Endpoint: "http://puppetdb:8080/\x7f", Facts: fixtureFacts()})
+	src, _ := newTestSource(t, &Config{Mode: modeBulk, Endpoint: "http://puppetdb:8080/\x7f", Facts: fixtureFacts()})
 	require.ErrorContains(t, src.load(context.Background()), "build puppetdb request")
 }
 
@@ -579,7 +637,7 @@ func TestPuppetDBTruncatedBody(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	src, _ := newTestSource(t, &Config{Endpoint: srv.URL, Facts: fixtureFacts()})
+	src, _ := newTestSource(t, &Config{Mode: modeBulk, Endpoint: srv.URL, Facts: fixtureFacts()})
 	require.ErrorContains(t, src.load(context.Background()), "read puppetdb response")
 }
 
@@ -628,7 +686,7 @@ func TestStartLoadsInBackground(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	src, _ := newTestSource(t, &Config{Endpoint: srv.URL, Facts: Facts{"facts.os.family": "os"}})
+	src, _ := newTestSource(t, &Config{Mode: modeBulk, Endpoint: srv.URL, Facts: Facts{"facts.os.family": "os"}})
 	require.NoError(t, src.Start(context.Background(), componenttest.NewNopHost()), "Start must not wait for the inventory")
 
 	_, _, err := src.Lookup(context.Background(), "a.example.com")
@@ -650,7 +708,7 @@ func TestReloadInterval(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newValueServer(t, "Debian")
-			src, _ := newTestSource(t, &Config{Endpoint: s.URL, Facts: Facts{"facts.os.family": "os"}, ReloadInterval: tc.interval})
+			src, _ := newTestSource(t, &Config{Mode: modeBulk, Endpoint: s.URL, Facts: Facts{"facts.os.family": "os"}, ReloadInterval: tc.interval})
 			clock := clockwork.NewFakeClock()
 			src.clock = clock
 			require.NoError(t, src.Start(context.Background(), componenttest.NewNopHost()))
@@ -669,7 +727,7 @@ func TestReloadInterval(t *testing.T) {
 func TestFirstLoadFailureKeepsRunning(t *testing.T) {
 	s := newValueServer(t, "Debian")
 	s.status.Store(http.StatusServiceUnavailable)
-	src, logs := newTestSource(t, &Config{Endpoint: s.URL, Facts: Facts{"facts.os.family": "os"}})
+	src, logs := newTestSource(t, &Config{Mode: modeBulk, Endpoint: s.URL, Facts: Facts{"facts.os.family": "os"}})
 	clock := clockwork.NewFakeClock()
 	src.clock = clock
 
@@ -700,7 +758,7 @@ func TestShutdownCancelsInFlightLoad(t *testing.T) {
 	}))
 	t.Cleanup(func() { close(release); srv.Close() })
 
-	src, err := newPuppetDB(&Config{Endpoint: srv.URL, Facts: fixtureFacts(), Timeout: time.Hour}, zap.NewNop())
+	src, err := newPuppetDB(&Config{Mode: modeBulk, Endpoint: srv.URL, Facts: fixtureFacts(), Timeout: time.Hour}, zap.NewNop())
 	require.NoError(t, err)
 	require.NoError(t, src.Start(context.Background(), componenttest.NewNopHost()))
 
@@ -713,7 +771,7 @@ func TestShutdownCancelsInFlightLoad(t *testing.T) {
 }
 
 func TestShutdownWithoutStart(t *testing.T) {
-	src, err := newPuppetDB(&Config{Endpoint: "http://puppetdb:8080", Facts: fixtureFacts()}, zap.NewNop())
+	src, err := newPuppetDB(&Config{Mode: modeBulk, Endpoint: "http://puppetdb:8080", Facts: fixtureFacts()}, zap.NewNop())
 	require.NoError(t, err)
 	require.NoError(t, src.Shutdown(context.Background()))
 }

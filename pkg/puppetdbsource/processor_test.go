@@ -39,11 +39,18 @@ const (
 
 // TestLookupProcessorShapes runs the upstream lookup processor with this
 // source registered through WithSources, in every config shape, and checks
-// that each one writes the same resource attributes.
+// that each one writes the same resource attributes, in both modes.
 func TestLookupProcessorShapes(t *testing.T) {
+	for _, mode := range []string{puppetdbsource.ModeOnDemand, puppetdbsource.ModeBulk} {
+		t.Run(mode, func(t *testing.T) { testLookupProcessorShapes(t, mode) })
+	}
+}
+
+func testLookupProcessorShapes(t *testing.T, mode string) {
 	s := puppetdbsource.NewPuppetDBServer(t, "ovx9")
 	pdb := func() map[string]any {
 		return map[string]any{
+			"mode":      mode,
 			"endpoint":  s.URL,
 			"page_size": 20,
 			"facts": map[string]any{
@@ -85,6 +92,7 @@ func TestLookupProcessorShapes(t *testing.T) {
 			name: "source with a list of facts named by path",
 			cfg: map[string]any{
 				"source": typed(map[string]any{
+					"mode":      mode,
 					"endpoint":  s.URL,
 					"page_size": 20,
 					"facts":     []any{"facts.os.family", "trusted.extensions.pp_role", "facts.processors.count", "facts.is_virtual"},
@@ -137,6 +145,9 @@ func TestLookupProcessorShapes(t *testing.T) {
 				"puppet.cpus":      "20",
 				"puppet.virtual":   "true",
 			}, got, "facts arrive as strings exactly as the Bindplane processor wrote them, and null facts are left out")
+			for _, q := range puppetdbsource.Recorded(s) {
+				require.Equal(t, mode == puppetdbsource.ModeBulk, q.Has("offset"), "only bulk mode pages through the inventory")
+			}
 		})
 	}
 }
@@ -157,7 +168,7 @@ func runLookupProcessor(t *testing.T, raw map[string]any, hostName string) map[s
 	require.NoError(t, proc.Start(context.Background(), componenttest.NewNopHost()))
 	t.Cleanup(func() { require.NoError(t, proc.Shutdown(context.Background())) })
 
-	// The inventory loads in the background, so send logs until one comes
+	// A bulk inventory loads in the background, so send logs until one comes
 	// back enriched.
 	var got map[string]any
 	require.Eventually(t, func() bool {

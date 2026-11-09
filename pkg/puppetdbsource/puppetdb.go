@@ -31,9 +31,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/processor/lookupprocessor/lookupsource"
 	"github.com/jonboulle/clockwork"
 	"go.opentelemetry.io/collector/component"
 	"go.uber.org/zap"
+	"golang.org/x/sync/singleflight"
 )
 
 var (
@@ -43,7 +45,9 @@ var (
 	errInvalidFact     = errors.New("invalid puppetdb fact path")
 	errInvalidAttr     = errors.New("invalid puppetdb attribute name")
 	errInvalidQuery    = errors.New("puppetdb query must be a JSON array")
-	errNegative        = errors.New("puppetdb timeout, page_size, max_nodes, and reload_interval must not be negative")
+	errNegative        = errors.New("puppetdb timeout, lookup_timeout, page_size, max_nodes, and reload_interval must not be negative")
+	errInvalidMode     = errors.New(`puppetdb mode must be "on_demand" or "bulk"`)
+	errInvalidCache    = errors.New("invalid puppetdb cache")
 	errNotLoaded       = errors.New("puppetdb inventory not loaded")
 	errTooManyNodes    = errors.New("puppetdb inventory exceeds max_nodes")
 	errPageTooLarge    = errors.New("puppetdb response page exceeds the size limit")
@@ -66,6 +70,9 @@ const (
 	maxPageBytes = 64 << 20
 
 	inventoryPath = "/pdb/query/v4/inventory"
+
+	defaultLookupTimeout = 5 * time.Second
+	defaultCacheSize     = 10_000
 )
 
 // index is one published inventory snapshot.
@@ -76,10 +83,12 @@ type index struct {
 
 // puppetDB is a lookup source over a PuppetDB or OpenVoxDB inventory.
 //
-// Each load pages through /pdb/query/v4/inventory with the selected facts and
-// publishes a complete index through an atomic pointer, so lookups never touch
-// the network and never see a partial reload. A failed load leaves the
-// previous index in place.
+// In on_demand mode (ondemand.go) a lookup queries PuppetDB for that one host
+// and caches the answer. In bulk mode each load pages through
+// /pdb/query/v4/inventory with the selected facts and publishes a complete
+// index through an atomic pointer, so lookups never touch the network and
+// never see a partial reload. A failed load leaves the previous index in
+// place.
 type puppetDB struct {
 	cfg      *Config
 	facts    Facts
@@ -88,9 +97,24 @@ type puppetDB struct {
 	endpoint string
 	paths    []string // sorted fact paths, the extract column order
 	query    string
+	filter   json.RawMessage // the user's query, when set
 	interval time.Duration
 	data     atomic.Pointer[index]
 
+	// On-demand state. lookup is the cached host query; group shares one
+	// query among concurrent lookups of the same key; ambiguous records the
+	// short names already logged.
+	onDemand      bool
+	lookup        lookupsource.LookupFunc
+	lookupTimeout time.Duration
+	cache         *lookupsource.Cache
+	avail         *availability
+	group         singleflight.Group
+	ambiguous     sync.Map
+
+	// ctx is canceled by Shutdown, which stops the reload loop and any query
+	// in flight.
+	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
@@ -122,33 +146,61 @@ func newPuppetDB(cfg *Config, logger *zap.Logger) (*puppetDB, error) {
 	facts := maps.Clone(cfg.Facts)
 	paths := slices.Sorted(maps.Keys(facts))
 
-	query, err := buildQuery(paths, cfg.Query)
+	var filter json.RawMessage
+	var clauses []any
+	if cfg.Query != "" {
+		filter = json.RawMessage(cfg.Query)
+		clauses = append(clauses, filter)
+	}
+	query, err := buildQuery(paths, clauses...)
 	if err != nil {
 		return nil, err
 	}
 
-	return &puppetDB{
+	lookupTimeout := cfg.LookupTimeout
+	if lookupTimeout == 0 {
+		lookupTimeout = defaultLookupTimeout
+	}
+
+	logger = logger.With(zap.String("endpoint", cfg.Endpoint))
+	ctx, cancel := context.WithCancel(context.Background())
+	p := &puppetDB{
 		cfg:          cfg,
 		facts:        facts,
-		logger:       logger.With(zap.String("endpoint", cfg.Endpoint)),
+		logger:       logger,
 		client:       &http.Client{Timeout: timeout, Transport: transport},
 		endpoint:     strings.TrimRight(cfg.Endpoint, "/") + inventoryPath,
 		paths:        paths,
 		query:        query,
+		filter:       filter,
 		interval:     interval,
 		clock:        clockwork.NewRealClock(),
 		maxPageBytes: maxPageBytes,
-	}, nil
+
+		onDemand:      cfg.Mode != modeBulk,
+		lookupTimeout: lookupTimeout,
+		avail:         newAvailability(logger),
+		ctx:           ctx,
+		cancel:        cancel,
+	}
+	if p.onDemand {
+		p.cache = lookupsource.NewCache(cfg.Cache)
+		p.lookup = lookupsource.WrapWithCache(p.cache, p.lookupHost)
+		p.warnBulkSettings()
+	}
+	return p, nil
 }
 
-// Start loads the inventory in the background and reloads it on the interval.
-// It returns without waiting for the first load, so an unreachable server does
-// not stop the collector; records pass through un-enriched until a load works.
+// Start, in bulk mode, loads the inventory in the background and reloads it
+// on the interval. It returns without waiting for the first load, so an
+// unreachable server does not stop the collector; records pass through
+// un-enriched until a load works. On-demand mode has nothing to start.
 func (p *puppetDB) Start(context.Context, component.Host) error {
-	ctx, cancel := context.WithCancel(context.Background())
-	p.cancel = cancel
+	if p.onDemand {
+		return nil
+	}
 	p.wg.Add(1)
-	go p.reloadLoop(ctx)
+	go p.reloadLoop(p.ctx)
 	return nil
 }
 
@@ -169,12 +221,10 @@ func (p *puppetDB) reloadLoop(ctx context.Context) {
 	}
 }
 
-// Shutdown cancels a load in flight, waits for the reload loop, and releases
-// idle connections.
+// Shutdown cancels a load or query in flight, waits for the reload loop, and
+// releases idle connections.
 func (p *puppetDB) Shutdown(context.Context) error {
-	if p.cancel != nil {
-		p.cancel()
-	}
+	p.cancel()
 	p.wg.Wait()
 	p.client.CloseIdleConnections()
 	return nil
@@ -184,7 +234,10 @@ func (p *puppetDB) Shutdown(context.Context) error {
 // when match_short_hostname is set and the short name is unambiguous. Values
 // are strings: numbers keep their JSON text and structured facts are JSON.
 // The returned map is shared and must not be modified.
-func (p *puppetDB) Lookup(_ context.Context, key string) (any, bool, error) {
+func (p *puppetDB) Lookup(ctx context.Context, key string) (any, bool, error) {
+	if p.onDemand {
+		return p.lookup(ctx, key)
+	}
 	idx := p.data.Load()
 	if idx == nil {
 		return nil, false, errNotLoaded
@@ -243,12 +296,16 @@ func (p *puppetDB) load(ctx context.Context) error {
 }
 
 // buildQuery builds the extract request: certname plus each selected path,
-// ANDed with the user's filter when one is set.
-func buildQuery(paths []string, filter string) (string, error) {
+// restricted by the clauses given, ANDed when there is more than one.
+func buildQuery(paths []string, clauses ...any) (string, error) {
 	columns := append([]string{"certname"}, paths...)
 	q := []any{"extract", columns}
-	if filter != "" {
-		q = append(q, json.RawMessage(filter))
+	switch len(clauses) {
+	case 0:
+	case 1:
+		q = append(q, clauses[0])
+	default:
+		q = append(q, append([]any{"and"}, clauses...))
 	}
 	out, err := json.Marshal(q)
 	if err != nil {
@@ -263,7 +320,11 @@ func (p *puppetDB) fetchPage(ctx context.Context, limit, offset int) ([]map[stri
 	params.Set("order_by", `[{"field":"certname"}]`)
 	params.Set("limit", strconv.Itoa(limit))
 	params.Set("offset", strconv.Itoa(offset))
+	return p.fetch(ctx, params)
+}
 
+// fetch runs one inventory query and decodes its rows.
+func (p *puppetDB) fetch(ctx context.Context, params url.Values) ([]map[string]any, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.endpoint+"?"+params.Encode(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("build puppetdb request: %w", err)

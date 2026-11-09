@@ -29,8 +29,12 @@ import (
 func TestFactory(t *testing.T) {
 	f := NewFactory()
 	require.Equal(t, "puppetdb", f.Type())
-	require.Equal(t, &Config{ReloadInterval: 30 * time.Minute}, f.CreateDefaultConfig(),
-		"a PuppetDB reload fetches the whole inventory, so it defaults to the Puppet agent's 30m run interval")
+	require.Equal(t, &Config{
+		Mode:           modeOnDemand,
+		ReloadInterval: 30 * time.Minute,
+		Cache:          lookupsource.CacheConfig{Enabled: true, Size: defaultCacheSize, TTL: 30 * time.Minute, NegativeTTL: 5 * time.Minute},
+	}, f.CreateDefaultConfig(),
+		"a bulk reload fetches the whole inventory, so it defaults to the Puppet agent's 30m run interval")
 
 	src, err := f.CreateSource(context.Background(), settings(), &Config{Endpoint: "http://puppetdb:8080", Facts: fixtureFacts()})
 	require.NoError(t, err)

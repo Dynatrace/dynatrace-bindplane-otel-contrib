@@ -23,13 +23,24 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/processor/lookupprocessor/lookupsource"
 	"github.com/go-viper/mapstructure/v2"
 	"go.opentelemetry.io/collector/config/configtls"
+)
+
+// Modes. on_demand asks PuppetDB for one host the first time telemetry from
+// it is seen and caches the answer; bulk holds the whole inventory in memory.
+const (
+	modeOnDemand = "on_demand"
+	modeBulk     = "bulk"
 )
 
 // Config is the configuration for the puppetdb lookup source. It also serves
 // OpenVoxDB, which implements the same query API.
 type Config struct {
+	// Mode is on_demand (the default) or bulk.
+	Mode string `mapstructure:"mode"`
+
 	Endpoint           string                 `mapstructure:"endpoint"`
 	TLS                configtls.ClientConfig `mapstructure:"tls"`
 	Timeout            time.Duration          `mapstructure:"timeout"`
@@ -39,9 +50,16 @@ type Config struct {
 	PageSize           int                    `mapstructure:"page_size"`
 	MaxNodes           int                    `mapstructure:"max_nodes"`
 
-	// ReloadInterval is how often the inventory is fetched again. Zero uses
-	// the 30m default, as the Bindplane lookup processor always has.
+	// ReloadInterval is how often the bulk inventory is fetched again. Zero
+	// uses the 30m default. Bulk mode only, as are page_size and max_nodes.
 	ReloadInterval time.Duration `mapstructure:"reload_interval"`
+
+	// LookupTimeout bounds one on-demand lookup, so a slow PuppetDB delays a
+	// record by at most this long. Zero uses the 5s default.
+	LookupTimeout time.Duration `mapstructure:"lookup_timeout"`
+
+	// Cache holds on-demand results, including misses for unknown hosts.
+	Cache lookupsource.CacheConfig `mapstructure:"cache"`
 }
 
 // Facts maps an inventory field path to the name its value is returned under.
@@ -87,8 +105,17 @@ func (cfg *Config) Validate() error {
 	if u, err := url.Parse(cfg.Endpoint); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("%w: %q", errInvalidEndpoint, cfg.Endpoint)
 	}
-	if cfg.Timeout < 0 || cfg.PageSize < 0 || cfg.MaxNodes < 0 || cfg.ReloadInterval < 0 {
+	if cfg.Timeout < 0 || cfg.LookupTimeout < 0 || cfg.PageSize < 0 || cfg.MaxNodes < 0 || cfg.ReloadInterval < 0 {
 		return errNegative
+	}
+	switch cfg.Mode {
+	case "", modeOnDemand:
+		if err := cfg.Cache.Validate(); err != nil {
+			return fmt.Errorf("%w: %w", errInvalidCache, err)
+		}
+	case modeBulk:
+	default:
+		return fmt.Errorf("%w, not %q", errInvalidMode, cfg.Mode)
 	}
 	if len(cfg.Facts) == 0 {
 		return errMissingFacts
