@@ -15,6 +15,7 @@ import (
 	"go.opentelemetry.io/collector/processor"
 	"go.opentelemetry.io/collector/processor/processorhelper"
 
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/puppetdbsource"
 	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/processor/lookupprocessor/internal/metadata"
 	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/processor/lookupprocessor/internal/source/api"
 	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/processor/lookupprocessor/internal/source/csv"
@@ -106,7 +107,7 @@ func defaultSources() map[string]lookupsource.SourceFactory {
 
 // NewFactory creates a factory for the lookup processor with the built-in sources.
 func NewFactory() processor.Factory {
-	return NewFactoryWithOptions()
+	return NewFactoryWithOptions(WithAdditionalSources(puppetdbsource.NewFactory()))
 }
 
 // NewFactoryWithOptions creates a lookup processor factory with custom sources.
