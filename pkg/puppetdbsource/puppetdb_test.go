@@ -182,7 +182,10 @@ func newTestSource(t *testing.T, cfg *Config) (*puppetDB, *observer.ObservedLogs
 
 func TestPuppetDBConfigValidate(t *testing.T) {
 	valid := func() *Config {
-		return &Config{Endpoint: "https://puppetdb:8081", Facts: Facts{"facts.os.family": "os"}}
+		cfg := createDefaultConfig().(*Config)
+		cfg.Endpoint = "https://puppetdb:8081"
+		cfg.Facts = Facts{"facts.os.family": "os"}
+		return cfg
 	}
 	testCases := []struct {
 		name   string
@@ -218,6 +221,23 @@ func TestPuppetDBConfigValidate(t *testing.T) {
 		{name: "on_demand cache without a size", mutate: func(c *Config) {
 			c.Cache = lookupsource.CacheConfig{Enabled: true}
 		}, err: errInvalidCache},
+		{name: "bulk with cache settings", mutate: func(c *Config) {
+			c.Mode = modeBulk
+			c.Cache.TTL = time.Minute
+		}, err: errCacheInBulk},
+		{name: "bulk with the cache disabled", mutate: func(c *Config) {
+			c.Mode = modeBulk
+			c.Cache.Enabled = false
+		}, err: errCacheInBulk},
+		{name: "bulk with storage", mutate: func(c *Config) {
+			c.Mode = modeBulk
+			c.Storage = "file_storage/puppetdb"
+		}},
+		{name: "bulk with a malformed storage ID", mutate: func(c *Config) {
+			c.Mode = modeBulk
+			c.Storage = "file storage"
+		}, err: errInvalidStorage},
+		{name: "on_demand with storage", mutate: func(c *Config) { c.Storage = "file_storage" }, err: errStorageOnDemand},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
