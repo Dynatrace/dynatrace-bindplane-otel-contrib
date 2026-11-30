@@ -1,6 +1,6 @@
 module github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/snapshot
 
-go 1.26.10
+go 1.26.11
 
 require (
 	github.com/jonboulle/clockwork v0.5.0

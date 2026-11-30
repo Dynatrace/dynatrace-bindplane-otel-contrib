@@ -1,6 +1,6 @@
 module github.com/dynatrace/dynatrace-bindplane-otel-contrib/receiver/oktareceiver
 
-go 1.26.10
+go 1.26.11
 
 require (
 	github.com/okta/okta-sdk-golang/v8 v8.0.0

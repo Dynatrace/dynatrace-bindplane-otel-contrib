@@ -1,6 +1,6 @@
 module github.com/dynatrace/dynatrace-bindplane-otel-contrib/processor/ocsfstandardizationprocessor
 
-go 1.26.10
+go 1.26.11
 
 require (
 	github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/expr v1.4.0

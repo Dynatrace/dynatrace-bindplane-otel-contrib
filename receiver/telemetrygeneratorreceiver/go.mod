@@ -1,6 +1,6 @@
 module github.com/dynatrace/dynatrace-bindplane-otel-contrib/receiver/telemetrygeneratorreceiver
 
-go 1.26.10
+go 1.26.11
 
 require (
 	github.com/observiq/blitz v0.22.0
