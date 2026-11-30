@@ -16,7 +16,7 @@ This exporter can be used to send metrics, traces, and logs to Google Cloud Moni
 | `user_agent`       | `StanzaLogAgent/{{version}}` | `false`  | Overrides the user agent used when making requests.                                                                                                                                                          |
 | `timeout`          | `12s`            | `false`  | The timeout for API calls.                                                                                                                                                                                   |
 | `sending_queue`    |                  | `false`  | Determines how telemetry data is buffered before exporting.                                                                                                                                                  |
-| `batch`            |                  | `false`  | The config of the exporter's [batch processor](https://github.com/open-telemetry/opentelemetry-collector/blob/v0.165.0/processor/batchprocessor).                                                            |
+| `batch`            |                  | `false`  | The config of the exporter's [batch processor](https://github.com/open-telemetry/opentelemetry-collector/blob/v0.166.0/processor/batchprocessor).                                                            |
 | `append_host`      |                  | `true`   | Append the agent's hostname to incoming telemetry if not already present.                                                                                                                                    |
 
 ## Example Configurations

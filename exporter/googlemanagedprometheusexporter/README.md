@@ -24,7 +24,7 @@ This exporter can be used to send metrics to Google Cloud Managed Service for Pr
 | `project`          | string  |                  | `false`  | The GCP project used when exporting telemetry data. If not set, the exporter will attempt to extract the value from the specified credentials.                                                                                               |
 | `use_insecure`     | boolean | `false`          | `false`  | Uses gRPC communication if true. Only has an effect if the endpoint is set.                                                                                                                                                                  |
 | `user_agent`       | string  | `StanzaLogAgent/{{version}}` | `false`  | Overrides the user agent used when making requests.                                                                                                                                                                                          |
-| `sending_queue`    | object  |                  | `false`  | Determines how telemetry data is buffered before exporting. See the documentation for the [exporter helper](https://github.com/open-telemetry/opentelemetry-collector/blob/v0.165.0/exporter/exporterhelper/README.md) for more information. |
+| `sending_queue`    | object  |                  | `false`  | Determines how telemetry data is buffered before exporting. See the documentation for the [exporter helper](https://github.com/open-telemetry/opentelemetry-collector/blob/v0.166.0/exporter/exporterhelper/README.md) for more information. |
 
 ## Example configuration
 
