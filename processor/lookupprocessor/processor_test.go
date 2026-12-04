@@ -1,452 +1,1026 @@
-// Copyright  Dynatrace LLC
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//      http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
 
 package lookupprocessor
 
 import (
 	"context"
-	"encoding/csv"
-	"fmt"
+	"errors"
 	"os"
-	"sync"
+	"path/filepath"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/collector/component/componenttest"
+	"go.opentelemetry.io/collector/consumer/consumertest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
-	"go.uber.org/zap"
+	"go.opentelemetry.io/collector/processor/processortest"
+
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/processor/lookupprocessor/internal/metadata"
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/processor/lookupprocessor/lookupsource"
 )
 
-func TestProcessLogs(t *testing.T) {
-	testCases := []struct {
-		name        string
-		context     string
-		field       string
-		csvContents map[string]any
-		createLogs  func() plog.Logs
-		validate    func(t *testing.T, results plog.Logs, err error)
-	}{
-		{
-			name:    "logs with resource context",
-			context: resourceContext,
-			field:   "ip",
-			csvContents: map[string]any{
-				"ip":     "0.0.0.0",
-				"env":    "prod",
-				"region": "us-west",
+func TestProcessorLookup(t *testing.T) {
+	mappings := map[string]any{
+		"key1":  "val1",
+		"key2":  "val2",
+		"rsrc1": "rsrcval1",
+	}
+
+	factory := NewFactoryWithOptions(WithSources(mockMapSourceFactory(mappings)))
+	cfg := &Config{
+		Source: SourceConfig{Type: "mockmap"},
+		Lookups: []LookupConfig{
+			{
+				Key:     `log.attributes["k"]`,
+				Context: ContextRecord,
+				Attributes: []AttributeMapping{
+					{Destination: "out", Default: "default"},
+				},
 			},
-			createLogs: func() plog.Logs {
-				ld := plog.NewLogs()
-				resourceLogs := ld.ResourceLogs().AppendEmpty()
-				resourceLogs.Resource().Attributes().PutStr("ip", "0.0.0.0")
-				return ld
-			},
-			validate: func(t *testing.T, results plog.Logs, err error) {
-				require.NoError(t, err)
-				resourceOutput := results.ResourceLogs().At(0)
-				attrs := resourceOutput.Resource().Attributes().AsRaw()
-				require.Equal(t, "0.0.0.0", attrs["ip"])
-				require.Equal(t, "prod", attrs["env"])
-				require.Equal(t, "us-west", attrs["region"])
-			},
-		},
-		{
-			name:    "logs with attributes context",
-			context: attributesContext,
-			field:   "ip",
-			csvContents: map[string]any{
-				"ip":     "0.0.0.0",
-				"env":    "prod",
-				"region": "us-west",
-			},
-			createLogs: func() plog.Logs {
-				ld := plog.NewLogs()
-				resourceLogs := ld.ResourceLogs().AppendEmpty()
-				scopeLogs := resourceLogs.ScopeLogs().AppendEmpty()
-				logs := scopeLogs.LogRecords().AppendEmpty()
-				logs.Attributes().PutStr("ip", "0.0.0.0")
-				return ld
-			},
-			validate: func(t *testing.T, results plog.Logs, err error) {
-				require.NoError(t, err)
-				resourceOutput := results.ResourceLogs().At(0)
-				scopeOutput := resourceOutput.ScopeLogs().At(0)
-				logs := scopeOutput.LogRecords().At(0)
-				attrs := logs.Attributes().AsRaw()
-				require.Equal(t, "0.0.0.0", attrs["ip"])
-				require.Equal(t, "prod", attrs["env"])
-				require.Equal(t, "us-west", attrs["region"])
-			},
-		},
-		{
-			name:    "logs with body context",
-			context: bodyContext,
-			field:   "ip",
-			csvContents: map[string]any{
-				"ip":     "0.0.0.0",
-				"env":    "prod",
-				"region": "us-west",
-			},
-			createLogs: func() plog.Logs {
-				ld := plog.NewLogs()
-				resourceLogs := ld.ResourceLogs().AppendEmpty()
-				scopeLogs := resourceLogs.ScopeLogs().AppendEmpty()
-				logs := scopeLogs.LogRecords().AppendEmpty()
-				body := logs.Body().SetEmptyMap()
-				body.PutStr("ip", "0.0.0.0")
-				return ld
-			},
-			validate: func(t *testing.T, results plog.Logs, err error) {
-				require.NoError(t, err)
-				resourceOutput := results.ResourceLogs().At(0)
-				scopeOutput := resourceOutput.ScopeLogs().At(0)
-				logs := scopeOutput.LogRecords().At(0)
-				body := logs.Body().Map().AsRaw()
-				require.Equal(t, "0.0.0.0", body["ip"])
-				require.Equal(t, "prod", body["env"])
-				require.Equal(t, "us-west", body["region"])
+			{
+				Key:     `resource.attributes["rk"]`,
+				Context: ContextResource,
+				Attributes: []AttributeMapping{
+					{Destination: "rout"},
+				},
 			},
 		},
 	}
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			csvPath := createTestCSVFile(t, tc.csvContents)
-			csvFile := NewCSVFile(csvPath, tc.field, zap.NewNop())
-			err := csvFile.Load()
-			require.NoError(t, err)
+	sink := &consumertest.LogsSink{}
+	settings := processortest.NewNopSettings(metadata.Type)
 
-			processor := lookupProcessor{
-				logger:  zap.NewNop(),
-				source:  csvFile,
-				context: tc.context,
-				field:   tc.field,
-			}
+	proc, err := factory.CreateLogs(t.Context(), settings, cfg, sink)
+	require.NoError(t, err)
 
-			results, err := processor.processLogs(context.Background(), tc.createLogs())
-			tc.validate(t, results, err)
+	host := componenttest.NewNopHost()
+	require.NoError(t, proc.Start(t.Context(), host))
+	defer func() { _ = proc.Shutdown(t.Context()) }()
+
+	logs := plog.NewLogs()
+	rl := logs.ResourceLogs().AppendEmpty()
+	rl.Resource().Attributes().PutStr("rk", "rsrc1")
+
+	sl := rl.ScopeLogs().AppendEmpty()
+	sl.LogRecords().AppendEmpty().Attributes().PutStr("k", "key1")
+	sl.LogRecords().AppendEmpty().Attributes().PutStr("k", "missing")
+	sl.LogRecords().AppendEmpty().Attributes().PutStr("k", "key2")
+
+	err = proc.ConsumeLogs(t.Context(), logs)
+	require.NoError(t, err)
+
+	require.Len(t, sink.AllLogs(), 1)
+	processedLogs := sink.AllLogs()[0]
+
+	rout, ok := processedLogs.ResourceLogs().At(0).Resource().Attributes().Get("rout")
+	assert.True(t, ok)
+	assert.Equal(t, "rsrcval1", rout.Str())
+
+	records := processedLogs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords()
+	require.Equal(t, 3, records.Len())
+
+	out1, ok := records.At(0).Attributes().Get("out")
+	assert.True(t, ok)
+	assert.Equal(t, "val1", out1.Str())
+
+	out2, ok := records.At(1).Attributes().Get("out")
+	assert.True(t, ok)
+	assert.Equal(t, "default", out2.Str())
+
+	out3, ok := records.At(2).Attributes().Get("out")
+	assert.True(t, ok)
+	assert.Equal(t, "val2", out3.Str())
+}
+
+func TestProcessorTracesLookup(t *testing.T) {
+	mappings := map[string]any{
+		"key1":  "val1",
+		"key2":  "val2",
+		"rsrc1": "rsrcval1",
+	}
+
+	factory := NewFactoryWithOptions(WithSources(mockMapSourceFactory(mappings)))
+	cfg := &Config{
+		Source: SourceConfig{Type: "mockmap"},
+		Lookups: []LookupConfig{
+			{
+				Key:     `span.attributes["k"]`,
+				Context: ContextRecord,
+				Attributes: []AttributeMapping{
+					{Destination: "out", Default: "default"},
+				},
+			},
+			{
+				Key:     `resource.attributes["rk"]`,
+				Context: ContextResource,
+				Attributes: []AttributeMapping{
+					{Destination: "rout"},
+				},
+			},
+		},
+	}
+
+	sink := &consumertest.TracesSink{}
+	settings := processortest.NewNopSettings(metadata.Type)
+
+	proc, err := factory.CreateTraces(t.Context(), settings, cfg, sink)
+	require.NoError(t, err)
+
+	host := componenttest.NewNopHost()
+	require.NoError(t, proc.Start(t.Context(), host))
+	defer func() { _ = proc.Shutdown(t.Context()) }()
+
+	traces := ptrace.NewTraces()
+	rs := traces.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("rk", "rsrc1")
+
+	ss := rs.ScopeSpans().AppendEmpty()
+	ss.Spans().AppendEmpty().Attributes().PutStr("k", "key1")
+	ss.Spans().AppendEmpty().Attributes().PutStr("k", "missing")
+	ss.Spans().AppendEmpty().Attributes().PutStr("k", "key2")
+
+	err = proc.ConsumeTraces(t.Context(), traces)
+	require.NoError(t, err)
+
+	require.Len(t, sink.AllTraces(), 1)
+	processedTraces := sink.AllTraces()[0]
+
+	rout, ok := processedTraces.ResourceSpans().At(0).Resource().Attributes().Get("rout")
+	assert.True(t, ok)
+	assert.Equal(t, "rsrcval1", rout.Str())
+
+	spans := processedTraces.ResourceSpans().At(0).ScopeSpans().At(0).Spans()
+	require.Equal(t, 3, spans.Len())
+
+	out1, ok := spans.At(0).Attributes().Get("out")
+	assert.True(t, ok)
+	assert.Equal(t, "val1", out1.Str())
+
+	out2, ok := spans.At(1).Attributes().Get("out")
+	assert.True(t, ok)
+	assert.Equal(t, "default", out2.Str())
+
+	out3, ok := spans.At(2).Attributes().Get("out")
+	assert.True(t, ok)
+	assert.Equal(t, "val2", out3.Str())
+}
+
+func TestProcessorMetricsLookup(t *testing.T) {
+	mappings := map[string]any{
+		"key1":  "val1",
+		"key2":  "val2",
+		"rsrc1": "rsrcval1",
+	}
+
+	factory := NewFactoryWithOptions(WithSources(mockMapSourceFactory(mappings)))
+	cfg := &Config{
+		Source: SourceConfig{Type: "mockmap"},
+		Lookups: []LookupConfig{
+			{
+				Key:     `datapoint.attributes["k"]`,
+				Context: ContextRecord,
+				Attributes: []AttributeMapping{
+					{Destination: "out", Default: "default"},
+				},
+			},
+			{
+				Key:     `resource.attributes["rk"]`,
+				Context: ContextResource,
+				Attributes: []AttributeMapping{
+					{Destination: "rout"},
+				},
+			},
+		},
+	}
+
+	sink := &consumertest.MetricsSink{}
+	settings := processortest.NewNopSettings(metadata.Type)
+
+	proc, err := factory.CreateMetrics(t.Context(), settings, cfg, sink)
+	require.NoError(t, err)
+
+	host := componenttest.NewNopHost()
+	require.NoError(t, proc.Start(t.Context(), host))
+	defer func() { _ = proc.Shutdown(t.Context()) }()
+
+	md := pmetric.NewMetrics()
+	rm := md.ResourceMetrics().AppendEmpty()
+	rm.Resource().Attributes().PutStr("rk", "rsrc1")
+	sm := rm.ScopeMetrics().AppendEmpty()
+
+	gaugeMetric := sm.Metrics().AppendEmpty()
+	gaugeMetric.SetName("gauge")
+	gaugeMetric.SetEmptyGauge().DataPoints().AppendEmpty().Attributes().PutStr("k", "key1")
+	gaugeMetric.Gauge().DataPoints().AppendEmpty().Attributes().PutStr("k", "missing")
+
+	sumMetric := sm.Metrics().AppendEmpty()
+	sumMetric.SetName("sum")
+	sumMetric.SetEmptySum().DataPoints().AppendEmpty().Attributes().PutStr("k", "key2")
+
+	histMetric := sm.Metrics().AppendEmpty()
+	histMetric.SetName("hist")
+	histMetric.SetEmptyHistogram().DataPoints().AppendEmpty().Attributes().PutStr("k", "key1")
+
+	expHistMetric := sm.Metrics().AppendEmpty()
+	expHistMetric.SetName("exphist")
+	expHistMetric.SetEmptyExponentialHistogram().DataPoints().AppendEmpty().Attributes().PutStr("k", "key2")
+
+	summaryMetric := sm.Metrics().AppendEmpty()
+	summaryMetric.SetName("summary")
+	summaryMetric.SetEmptySummary().DataPoints().AppendEmpty().Attributes().PutStr("k", "key1")
+
+	err = proc.ConsumeMetrics(t.Context(), md)
+	require.NoError(t, err)
+
+	require.Len(t, sink.AllMetrics(), 1)
+	processedMetrics := sink.AllMetrics()[0]
+
+	rout, ok := processedMetrics.ResourceMetrics().At(0).Resource().Attributes().Get("rout")
+	assert.True(t, ok)
+	assert.Equal(t, "rsrcval1", rout.Str())
+
+	metrics := processedMetrics.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics()
+	require.Equal(t, 5, metrics.Len())
+
+	out, ok := metrics.At(0).Gauge().DataPoints().At(0).Attributes().Get("out")
+	assert.True(t, ok)
+	assert.Equal(t, "val1", out.Str())
+
+	out, ok = metrics.At(0).Gauge().DataPoints().At(1).Attributes().Get("out")
+	assert.True(t, ok)
+	assert.Equal(t, "default", out.Str())
+
+	out, ok = metrics.At(1).Sum().DataPoints().At(0).Attributes().Get("out")
+	assert.True(t, ok)
+	assert.Equal(t, "val2", out.Str())
+
+	out, ok = metrics.At(2).Histogram().DataPoints().At(0).Attributes().Get("out")
+	assert.True(t, ok)
+	assert.Equal(t, "val1", out.Str())
+
+	out, ok = metrics.At(3).ExponentialHistogram().DataPoints().At(0).Attributes().Get("out")
+	assert.True(t, ok)
+	assert.Equal(t, "val2", out.Str())
+
+	out, ok = metrics.At(4).Summary().DataPoints().At(0).Attributes().Get("out")
+	assert.True(t, ok)
+	assert.Equal(t, "val1", out.Str())
+}
+
+func TestProcessorLookupError(t *testing.T) {
+	errSource := lookupsource.NewSourceFactory(
+		"errsource",
+		func() lookupsource.SourceConfig { return &mockSourceConfig{} },
+		func(_ context.Context, _ lookupsource.CreateSettings, _ lookupsource.SourceConfig) (lookupsource.Source, error) {
+			return lookupsource.NewSource(
+				func(_ context.Context, _ string) (any, bool, error) {
+					return nil, false, errors.New("source error")
+				},
+				func() string { return "errsource" },
+				nil,
+				nil,
+			), nil
+		},
+	)
+
+	factory := NewFactoryWithOptions(WithSources(errSource))
+	cfg := &Config{
+		Source: SourceConfig{Type: "errsource"},
+		Lookups: []LookupConfig{
+			{
+				Key:        `log.attributes["k"]`,
+				Attributes: []AttributeMapping{{Destination: "out"}},
+			},
+		},
+	}
+
+	sink := &consumertest.LogsSink{}
+	settings := processortest.NewNopSettings(metadata.Type)
+
+	proc, err := factory.CreateLogs(t.Context(), settings, cfg, sink)
+	require.NoError(t, err)
+
+	host := componenttest.NewNopHost()
+	require.NoError(t, proc.Start(t.Context(), host))
+	defer func() { _ = proc.Shutdown(t.Context()) }()
+
+	logs := plog.NewLogs()
+	logs.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Attributes().PutStr("k", "anything")
+
+	require.NoError(t, proc.ConsumeLogs(t.Context(), logs))
+
+	records := sink.AllLogs()[0].ResourceLogs().At(0).ScopeLogs().At(0).LogRecords()
+	_, ok := records.At(0).Attributes().Get("out")
+	assert.False(t, ok, "out should not be set when lookup errors")
+}
+
+func TestProcessorMultipleResourcesAndScopes(t *testing.T) {
+	mappings := map[string]any{
+		"key1": "val1",
+		"key2": "val2",
+	}
+
+	factory := NewFactoryWithOptions(WithSources(mockMapSourceFactory(mappings)))
+	cfg := &Config{
+		Source: SourceConfig{Type: "mockmap"},
+		Lookups: []LookupConfig{
+			{
+				Key:        `log.attributes["k"]`,
+				Attributes: []AttributeMapping{{Destination: "out"}},
+			},
+		},
+	}
+
+	sink := &consumertest.LogsSink{}
+	settings := processortest.NewNopSettings(metadata.Type)
+
+	proc, err := factory.CreateLogs(t.Context(), settings, cfg, sink)
+	require.NoError(t, err)
+
+	host := componenttest.NewNopHost()
+	require.NoError(t, proc.Start(t.Context(), host))
+	defer func() { _ = proc.Shutdown(t.Context()) }()
+
+	logs := plog.NewLogs()
+
+	rl1 := logs.ResourceLogs().AppendEmpty()
+	rl1.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Attributes().PutStr("k", "key1")
+	rl1.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Attributes().PutStr("k", "key2")
+
+	rl2 := logs.ResourceLogs().AppendEmpty()
+	rl2.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Attributes().PutStr("k", "key1")
+
+	require.NoError(t, proc.ConsumeLogs(t.Context(), logs))
+
+	processedLogs := sink.AllLogs()[0]
+	require.Equal(t, 2, processedLogs.ResourceLogs().Len())
+
+	out, ok := processedLogs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Attributes().Get("out")
+	assert.True(t, ok)
+	assert.Equal(t, "val1", out.Str())
+
+	out, ok = processedLogs.ResourceLogs().At(0).ScopeLogs().At(1).LogRecords().At(0).Attributes().Get("out")
+	assert.True(t, ok)
+	assert.Equal(t, "val2", out.Str())
+
+	out, ok = processedLogs.ResourceLogs().At(1).ScopeLogs().At(0).LogRecords().At(0).Attributes().Get("out")
+	assert.True(t, ok)
+	assert.Equal(t, "val1", out.Str())
+}
+
+func TestProcessorMapResult(t *testing.T) {
+	// Source returns map[string]any for 1:N lookups
+	mapSource := lookupsource.NewSourceFactory(
+		"mapresult",
+		func() lookupsource.SourceConfig { return &mockSourceConfig{} },
+		func(_ context.Context, _ lookupsource.CreateSettings, _ lookupsource.SourceConfig) (lookupsource.Source, error) {
+			return lookupsource.NewSource(
+				func(_ context.Context, key string) (any, bool, error) {
+					if key == "user001" {
+						return map[string]any{
+							"name":  "Alice Johnson",
+							"email": "alice@example.com",
+							"role":  "admin",
+						}, true, nil
+					}
+					return nil, false, nil
+				},
+				func() string { return "mapresult" },
+				nil,
+				nil,
+			), nil
+		},
+	)
+
+	factory := NewFactoryWithOptions(WithSources(mapSource))
+	cfg := &Config{
+		Source: SourceConfig{Type: "mapresult"},
+		Lookups: []LookupConfig{
+			{
+				Key: `log.attributes["user.id"]`,
+				Attributes: []AttributeMapping{
+					{Source: "name", Destination: "user.name", Default: "Unknown"},
+					{Source: "email", Destination: "user.email"},
+					{Source: "role", Destination: "user.role", Context: ContextResource},
+				},
+			},
+		},
+	}
+
+	sink := &consumertest.LogsSink{}
+	settings := processortest.NewNopSettings(metadata.Type)
+
+	proc, err := factory.CreateLogs(t.Context(), settings, cfg, sink)
+	require.NoError(t, err)
+
+	host := componenttest.NewNopHost()
+	require.NoError(t, proc.Start(t.Context(), host))
+	defer func() { _ = proc.Shutdown(t.Context()) }()
+
+	// Test with found key
+	logs := plog.NewLogs()
+	rl := logs.ResourceLogs().AppendEmpty()
+	lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	lr.Attributes().PutStr("user.id", "user001")
+
+	err = proc.ConsumeLogs(t.Context(), logs)
+	require.NoError(t, err)
+
+	processedLogs := sink.AllLogs()[0]
+	record := processedLogs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+	resourceAttrs := processedLogs.ResourceLogs().At(0).Resource().Attributes()
+
+	name, ok := record.Attributes().Get("user.name")
+	assert.True(t, ok)
+	assert.Equal(t, "Alice Johnson", name.Str())
+
+	email, ok := record.Attributes().Get("user.email")
+	assert.True(t, ok)
+	assert.Equal(t, "alice@example.com", email.Str())
+
+	role, ok := resourceAttrs.Get("user.role")
+	assert.True(t, ok)
+	assert.Equal(t, "admin", role.Str())
+}
+
+func TestProcessorMapResultNotFound(t *testing.T) {
+	mapSource := lookupsource.NewSourceFactory(
+		"mapresult",
+		func() lookupsource.SourceConfig { return &mockSourceConfig{} },
+		func(_ context.Context, _ lookupsource.CreateSettings, _ lookupsource.SourceConfig) (lookupsource.Source, error) {
+			return lookupsource.NewSource(
+				func(_ context.Context, _ string) (any, bool, error) {
+					return nil, false, nil
+				},
+				func() string { return "mapresult" },
+				nil,
+				nil,
+			), nil
+		},
+	)
+
+	factory := NewFactoryWithOptions(WithSources(mapSource))
+	cfg := &Config{
+		Source: SourceConfig{Type: "mapresult"},
+		Lookups: []LookupConfig{
+			{
+				Key: `log.attributes["user.id"]`,
+				Attributes: []AttributeMapping{
+					{Source: "name", Destination: "user.name", Default: "Unknown"},
+					{Source: "email", Destination: "user.email"},
+				},
+			},
+		},
+	}
+
+	sink := &consumertest.LogsSink{}
+	settings := processortest.NewNopSettings(metadata.Type)
+
+	proc, err := factory.CreateLogs(t.Context(), settings, cfg, sink)
+	require.NoError(t, err)
+
+	host := componenttest.NewNopHost()
+	require.NoError(t, proc.Start(t.Context(), host))
+	defer func() { _ = proc.Shutdown(t.Context()) }()
+
+	logs := plog.NewLogs()
+	rl := logs.ResourceLogs().AppendEmpty()
+	lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	lr.Attributes().PutStr("user.id", "unknown-user")
+
+	err = proc.ConsumeLogs(t.Context(), logs)
+	require.NoError(t, err)
+
+	processedLogs := sink.AllLogs()[0]
+	record := processedLogs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+
+	// Default should be applied for "name"
+	name, ok := record.Attributes().Get("user.name")
+	assert.True(t, ok)
+	assert.Equal(t, "Unknown", name.Str())
+
+	// No default for "email" — should not be set
+	_, ok = record.Attributes().Get("user.email")
+	assert.False(t, ok)
+}
+
+func TestProcessorNoSourceAttribute(t *testing.T) {
+	factory := NewFactoryWithOptions(WithSources(mockSourceFactory("found")))
+
+	cfg := &Config{
+		Source: SourceConfig{Type: "mock"},
+		Lookups: []LookupConfig{
+			{
+				Key: `log.attributes["nonexistent"]`,
+				Attributes: []AttributeMapping{
+					{Destination: "result"},
+				},
+			},
+		},
+	}
+
+	sink := &consumertest.LogsSink{}
+	settings := processortest.NewNopSettings(metadata.Type)
+
+	proc, err := factory.CreateLogs(t.Context(), settings, cfg, sink)
+	require.NoError(t, err)
+
+	host := componenttest.NewNopHost()
+	require.NoError(t, proc.Start(t.Context(), host))
+	defer func() { _ = proc.Shutdown(t.Context()) }()
+
+	// Create test log without the source attribute
+	logs := plog.NewLogs()
+	rl := logs.ResourceLogs().AppendEmpty()
+	lr := rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+	lr.Attributes().PutStr("other", "value")
+
+	err = proc.ConsumeLogs(t.Context(), logs)
+	require.NoError(t, err)
+
+	// Result should not be set since source attribute doesn't exist
+	processedLogs := sink.AllLogs()[0]
+	_, exists := processedLogs.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Attributes().Get("result")
+	assert.False(t, exists, "result should not be set when source attribute is missing")
+}
+
+func TestProcessorValueTypes(t *testing.T) {
+	type unsupportedType struct{ field string }
+
+	mappings := map[string]any{
+		"int-key":    int64(42),
+		"float-key":  float64(3.14),
+		"bool-key":   true,
+		"bytes-key":  []byte("raw bytes"),
+		"slice-key":  []any{"a", "b", "c"},
+		"struct-key": unsupportedType{field: "test"},
+	}
+
+	factory := NewFactoryWithOptions(WithSources(mockMapSourceFactory(mappings)))
+	cfg := &Config{
+		Source: SourceConfig{Type: "mockmap"},
+		Lookups: []LookupConfig{
+			{
+				Key: `log.attributes["key"]`,
+				Attributes: []AttributeMapping{
+					{Destination: "result"},
+				},
+			},
+		},
+	}
+
+	sink := &consumertest.LogsSink{}
+	settings := processortest.NewNopSettings(metadata.Type)
+
+	proc, err := factory.CreateLogs(t.Context(), settings, cfg, sink)
+	require.NoError(t, err)
+
+	host := componenttest.NewNopHost()
+	require.NoError(t, proc.Start(t.Context(), host))
+	defer func() { _ = proc.Shutdown(t.Context()) }()
+
+	logs := plog.NewLogs()
+	rl := logs.ResourceLogs().AppendEmpty()
+	sl := rl.ScopeLogs().AppendEmpty()
+	for _, key := range []string{"int-key", "float-key", "bool-key", "bytes-key", "slice-key", "struct-key"} {
+		lr := sl.LogRecords().AppendEmpty()
+		lr.Attributes().PutStr("key", key)
+	}
+
+	err = proc.ConsumeLogs(t.Context(), logs)
+	require.NoError(t, err)
+
+	require.Len(t, sink.AllLogs(), 1)
+	records := sink.AllLogs()[0].ResourceLogs().At(0).ScopeLogs().At(0).LogRecords()
+	require.Equal(t, 6, records.Len())
+
+	// int64 => IntValue
+	val, ok := records.At(0).Attributes().Get("result")
+	assert.True(t, ok)
+	assert.Equal(t, pcommon.ValueTypeInt, val.Type())
+	assert.Equal(t, int64(42), val.Int())
+
+	// float64 => DoubleValue
+	val, ok = records.At(1).Attributes().Get("result")
+	assert.True(t, ok)
+	assert.Equal(t, pcommon.ValueTypeDouble, val.Type())
+	assert.Equal(t, float64(3.14), val.Double())
+
+	// bool => BoolValue
+	val, ok = records.At(2).Attributes().Get("result")
+	assert.True(t, ok)
+	assert.Equal(t, pcommon.ValueTypeBool, val.Type())
+	assert.True(t, val.Bool())
+
+	// []byte => BytesValue
+	val, ok = records.At(3).Attributes().Get("result")
+	assert.True(t, ok)
+	assert.Equal(t, pcommon.ValueTypeBytes, val.Type())
+	assert.Equal(t, []byte("raw bytes"), val.Bytes().AsRaw())
+
+	// []any => SliceValue
+	val, ok = records.At(4).Attributes().Get("result")
+	assert.True(t, ok)
+	assert.Equal(t, pcommon.ValueTypeSlice, val.Type())
+	assert.Equal(t, 3, val.Slice().Len())
+
+	// unsupported type => stringify fallback
+	val, ok = records.At(5).Attributes().Get("result")
+	assert.True(t, ok)
+	assert.Equal(t, pcommon.ValueTypeStr, val.Type())
+	assert.Equal(t, "{test}", val.Str())
+}
+
+// mockSourceFactory creates a source factory that always returns the given value.
+func mockSourceFactory(value string) lookupsource.SourceFactory {
+	return lookupsource.NewSourceFactory(
+		"mock",
+		func() lookupsource.SourceConfig { return &mockSourceConfig{} },
+		func(_ context.Context, _ lookupsource.CreateSettings, _ lookupsource.SourceConfig) (lookupsource.Source, error) {
+			return lookupsource.NewSource(
+				func(_ context.Context, _ string) (any, bool, error) {
+					return value, true, nil
+				},
+				func() string { return "mock" },
+				nil,
+				nil,
+			), nil
+		},
+	)
+}
+
+// mockMapSourceFactory creates a source factory that looks up values from a map.
+func mockMapSourceFactory(mappings map[string]any) lookupsource.SourceFactory {
+	return lookupsource.NewSourceFactory(
+		"mockmap",
+		func() lookupsource.SourceConfig { return &mockSourceConfig{} },
+		func(_ context.Context, _ lookupsource.CreateSettings, _ lookupsource.SourceConfig) (lookupsource.Source, error) {
+			return lookupsource.NewSource(
+				func(_ context.Context, key string) (any, bool, error) {
+					val, found := mappings[key]
+					return val, found, nil
+				},
+				func() string { return "mockmap" },
+				nil,
+				nil,
+			), nil
+		},
+	)
+}
+
+func TestAnyToString(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    any
+		expected string
+	}{
+		{
+			name:     "string input",
+			input:    "hello",
+			expected: "hello",
+		},
+		{
+			name:     "byte slice input",
+			input:    []byte("world"),
+			expected: "world",
+		},
+		{
+			name:     "int64 input",
+			input:    int64(42),
+			expected: "42",
+		},
+		{
+			name:     "float64 input",
+			input:    3.14159,
+			expected: "3.14159",
+		},
+		{
+			name:     "bool true input",
+			input:    true,
+			expected: "true",
+		},
+		{
+			name:     "bool false input",
+			input:    false,
+			expected: "false",
+		},
+		{
+			name:     "fallback/struct default type",
+			input:    struct{ ID int }{ID: 100},
+			expected: "{100}",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := anyToString(tt.input)
+			assert.Equal(t, tt.expected, result)
 		})
 	}
 }
 
-func TestProcessTraces(t *testing.T) {
-	testCases := []struct {
-		name         string
-		context      string
-		field        string
-		csvContents  map[string]any
-		createTraces func() ptrace.Traces
-		validate     func(t *testing.T, results ptrace.Traces, err error)
-	}{
-		{
-			name:    "traces with resource context",
-			context: resourceContext,
-			field:   "ip",
-			csvContents: map[string]any{
-				"ip":     "0.0.0.0",
-				"env":    "prod",
-				"region": "us-west",
-			},
-			createTraces: func() ptrace.Traces {
-				traces := ptrace.NewTraces()
-				resourceSpans := traces.ResourceSpans().AppendEmpty()
-				resourceSpans.Resource().Attributes().PutStr("ip", "0.0.0.0")
-				return traces
-			},
-			validate: func(t *testing.T, results ptrace.Traces, err error) {
-				require.NoError(t, err)
-				resourceOutput := results.ResourceSpans().At(0)
-				attrs := resourceOutput.Resource().Attributes().AsRaw()
-				require.Equal(t, "0.0.0.0", attrs["ip"])
-				require.Equal(t, "prod", attrs["env"])
-				require.Equal(t, "us-west", attrs["region"])
-			},
-		},
-		{
-			name:    "traces with attributes context",
-			context: attributesContext,
-			field:   "ip",
-			csvContents: map[string]any{
-				"ip":     "0.0.0.0",
-				"env":    "prod",
-				"region": "us-west",
-			},
-			createTraces: func() ptrace.Traces {
-				traces := ptrace.NewTraces()
-				resourceSpans := traces.ResourceSpans().AppendEmpty()
-				scopeSpans := resourceSpans.ScopeSpans().AppendEmpty()
-				spans := scopeSpans.Spans().AppendEmpty()
-				spans.Attributes().PutStr("ip", "0.0.0.0")
-				return traces
-			},
-			validate: func(t *testing.T, results ptrace.Traces, err error) {
-				require.NoError(t, err)
-				resourceOutput := results.ResourceSpans().At(0)
-				scopeOutput := resourceOutput.ScopeSpans().At(0)
-				spans := scopeOutput.Spans().At(0)
-				attrs := spans.Attributes().AsRaw()
-				require.Equal(t, "0.0.0.0", attrs["ip"])
-				require.Equal(t, "prod", attrs["env"])
-				require.Equal(t, "us-west", attrs["region"])
-			},
-		},
-		{
-			name:    "traces with body context",
-			context: bodyContext,
-			field:   "ip",
-			csvContents: map[string]any{
-				"ip":     "0.0.0.0",
-				"env":    "prod",
-				"region": "us-west",
-			},
-			createTraces: func() ptrace.Traces {
-				return ptrace.NewTraces()
-			},
-			validate: func(t *testing.T, _ ptrace.Traces, err error) {
-				require.Error(t, err)
-				require.ErrorIs(t, err, errInvalidContext)
-			},
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			csvPath := createTestCSVFile(t, tc.csvContents)
-			csvFile := NewCSVFile(csvPath, tc.field, zap.NewNop())
-			err := csvFile.Load()
-			require.NoError(t, err)
-
-			processor := lookupProcessor{
-				logger:  zap.NewNop(),
-				source:  csvFile,
-				context: tc.context,
-				field:   tc.field,
-			}
-
-			results, err := processor.processTraces(context.Background(), tc.createTraces())
-			tc.validate(t, results, err)
-		})
-	}
-}
-
-func TestProcessMetrics(t *testing.T) {
-	testCases := []struct {
+func TestExtractValue(t *testing.T) {
+	tests := []struct {
 		name          string
-		context       string
-		field         string
-		csvContents   map[string]any
-		createMetrics func() pmetric.Metrics
-		validate      func(t *testing.T, results pmetric.Metrics, err error)
+		result        any
+		found         bool
+		attr          AttributeMapping
+		expectedVal   any
+		expectedWrite bool
 	}{
 		{
-			name:    "metrics with resource context",
-			context: resourceContext,
-			field:   "ip",
-			csvContents: map[string]any{
-				"ip":     "0.0.0.0",
-				"env":    "prod",
-				"region": "us-west",
+			name:   "not found without default",
+			result: nil,
+			found:  false,
+			attr: AttributeMapping{
+				Default: "",
 			},
-			createMetrics: func() pmetric.Metrics {
-				metrics := pmetric.NewMetrics()
-				resourceMetrics := metrics.ResourceMetrics().AppendEmpty()
-				resourceMetrics.Resource().Attributes().PutStr("ip", "0.0.0.0")
-				return metrics
-			},
-			validate: func(t *testing.T, results pmetric.Metrics, err error) {
-				require.NoError(t, err)
-				resourceOutput := results.ResourceMetrics().At(0)
-				attrs := resourceOutput.Resource().Attributes().AsRaw()
-				require.Equal(t, "0.0.0.0", attrs["ip"])
-				require.Equal(t, "prod", attrs["env"])
-				require.Equal(t, "us-west", attrs["region"])
-			},
+			expectedVal:   nil,
+			expectedWrite: false,
 		},
 		{
-			name:    "sum metrics with attributes context",
-			context: attributesContext,
-			field:   "ip",
-			csvContents: map[string]any{
-				"ip":     "0.0.0.0",
-				"env":    "prod",
-				"region": "us-west",
+			name:   "not found with default",
+			result: nil,
+			found:  false,
+			attr: AttributeMapping{
+				Default: "fallback_val",
 			},
-			createMetrics: func() pmetric.Metrics {
-				metrics := pmetric.NewMetrics()
-				resourceMetrics := metrics.ResourceMetrics().AppendEmpty()
-				scopeMetrics := resourceMetrics.ScopeMetrics().AppendEmpty()
-				metric := scopeMetrics.Metrics().AppendEmpty()
-				sum := metric.SetEmptySum()
-				datapoint := sum.DataPoints().AppendEmpty()
-				datapoint.Attributes().PutStr("ip", "0.0.0.0")
-				return metrics
-			},
-			validate: func(t *testing.T, results pmetric.Metrics, err error) {
-				require.NoError(t, err)
-				resourceOutput := results.ResourceMetrics().At(0)
-				scopeOutput := resourceOutput.ScopeMetrics().At(0)
-				metric := scopeOutput.Metrics().At(0)
-				datapoint := metric.Sum().DataPoints().At(0)
-				attrs := datapoint.Attributes().AsRaw()
-				require.Equal(t, "0.0.0.0", attrs["ip"])
-				require.Equal(t, "prod", attrs["env"])
-				require.Equal(t, "us-west", attrs["region"])
-			},
+			expectedVal:   "fallback_val",
+			expectedWrite: true,
 		},
 		{
-			name:    "gauge metrics with attributes context",
-			context: attributesContext,
-			field:   "ip",
-			csvContents: map[string]any{
-				"ip":     "0.0.0.0",
-				"env":    "prod",
-				"region": "us-west",
+			name:   "scalar lookup without source field",
+			result: "direct_val",
+			found:  true,
+			attr: AttributeMapping{
+				Source: "",
 			},
-			createMetrics: func() pmetric.Metrics {
-				metrics := pmetric.NewMetrics()
-				resourceMetrics := metrics.ResourceMetrics().AppendEmpty()
-				scopeMetrics := resourceMetrics.ScopeMetrics().AppendEmpty()
-				metric := scopeMetrics.Metrics().AppendEmpty()
-				gauge := metric.SetEmptyGauge()
-				datapoint := gauge.DataPoints().AppendEmpty()
-				datapoint.Attributes().PutStr("ip", "0.0.0.0")
-				return metrics
-			},
-			validate: func(t *testing.T, results pmetric.Metrics, err error) {
-				require.NoError(t, err)
-				resourceOutput := results.ResourceMetrics().At(0)
-				scopeOutput := resourceOutput.ScopeMetrics().At(0)
-				metric := scopeOutput.Metrics().At(0)
-				datapoint := metric.Gauge().DataPoints().At(0)
-				attrs := datapoint.Attributes().AsRaw()
-				require.Equal(t, "0.0.0.0", attrs["ip"])
-				require.Equal(t, "prod", attrs["env"])
-				require.Equal(t, "us-west", attrs["region"])
-			},
+			expectedVal:   "direct_val",
+			expectedWrite: true,
 		},
 		{
-			name:    "metrics with body context",
-			context: bodyContext,
-			field:   "ip",
-			csvContents: map[string]any{
-				"ip":     "0.0.0.0",
-				"env":    "prod",
-				"region": "us-west",
+			name:   "map extraction when result is not a map",
+			result: "not_a_map_value",
+			found:  true,
+			attr: AttributeMapping{
+				Source: "field_a",
 			},
-			createMetrics: func() pmetric.Metrics {
-				return pmetric.NewMetrics()
+			expectedVal:   nil,
+			expectedWrite: false,
+		},
+		{
+			name:   "map extraction with missing key and no default",
+			result: map[string]any{"other_key": "val"},
+			found:  true,
+			attr: AttributeMapping{
+				Source:  "target_key",
+				Default: "",
 			},
-			validate: func(t *testing.T, _ pmetric.Metrics, err error) {
-				require.Error(t, err)
-				require.ErrorIs(t, err, errInvalidContext)
+			expectedVal:   nil,
+			expectedWrite: false,
+		},
+		{
+			name:   "map extraction with missing key and default present",
+			result: map[string]any{"other_key": "val"},
+			found:  true,
+			attr: AttributeMapping{
+				Source:  "target_key",
+				Default: "default_map_val",
 			},
+			expectedVal:   "default_map_val",
+			expectedWrite: true,
+		},
+		{
+			name:   "map extraction successful key match",
+			result: map[string]any{"target_key": "success_val"},
+			found:  true,
+			attr: AttributeMapping{
+				Source: "target_key",
+			},
+			expectedVal:   "success_val",
+			expectedWrite: true,
 		},
 	}
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			csvPath := createTestCSVFile(t, tc.csvContents)
-			csvFile := NewCSVFile(csvPath, tc.field, zap.NewNop())
-			err := csvFile.Load()
-			require.NoError(t, err)
-
-			processor := lookupProcessor{
-				logger:  zap.NewNop(),
-				source:  csvFile,
-				context: tc.context,
-				field:   tc.field,
-			}
-
-			results, err := processor.processMetrics(context.Background(), tc.createMetrics())
-			tc.validate(t, results, err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			val, ok := extractValue(tt.result, tt.found, &tt.attr)
+			assert.Equal(t, tt.expectedWrite, ok)
+			assert.Equal(t, tt.expectedVal, val)
 		})
 	}
 }
 
-func TestAddLookupValues(t *testing.T) {
-	csvContents := map[string]any{
-		"ip":     "0.0.0.0",
-		"env":    "prod",
-		"region": "us-west",
-	}
-	csvPath := createTestCSVFile(t, csvContents)
-	csvFile := NewCSVFile(csvPath, "ip", zap.NewNop())
-	err := csvFile.Load()
-	require.NoError(t, err)
-
-	sourceMap := pcommon.NewMap()
-	err = sourceMap.FromRaw(map[string]any{
-		"ip":   "0.0.0.0",
-		"host": "localhost",
-	})
-	require.NoError(t, err)
-
-	processor := lookupProcessor{
-		logger: zap.NewNop(),
-		source: csvFile,
-		field:  "ip",
+func TestProcessorAddAllFields(t *testing.T) {
+	mappings := map[string]any{
+		"user001": map[string]any{
+			"user.id": "user001",
+			"name":    "Alice Johnson",
+			"age":     int64(42),
+		},
+		"scalar": "just a string",
 	}
 
-	processor.addLookupValues(context.Background(), sourceMap)
-	expectedMap := map[string]any{
-		"ip":     "0.0.0.0",
-		"env":    "prod",
-		"region": "us-west",
-		"host":   "localhost",
+	tests := []struct {
+		name         string
+		lookup       LookupConfig
+		key          string
+		wantRecord   map[string]any
+		wantResource map[string]any
+	}{
+		{
+			name:       "record context",
+			lookup:     LookupConfig{Key: `log.attributes["user.id"]`},
+			key:        "user001",
+			wantRecord: map[string]any{"user.id": "user001", "name": "Alice Johnson", "age": int64(42)},
+		},
+		{
+			name:         "resource context",
+			lookup:       LookupConfig{Key: `log.attributes["user.id"]`, Context: ContextResource},
+			key:          "user001",
+			wantRecord:   map[string]any{"user.id": "user001"},
+			wantResource: map[string]any{"name": "Alice Johnson", "age": int64(42), "user.id": "user001"},
+		},
+		{
+			name:       "exclude_fields key field",
+			lookup:     LookupConfig{Key: `log.attributes["user.id"]`, ExcludeFields: []string{"user.id", "age"}},
+			key:        "user001",
+			wantRecord: map[string]any{"user.id": "user001", "name": "Alice Johnson"},
+		},
+		{
+			name:       "not found writes nothing",
+			lookup:     LookupConfig{Key: `log.attributes["user.id"]`},
+			key:        "missing",
+			wantRecord: map[string]any{"user.id": "missing"},
+		},
+		{
+			name:       "scalar result writes nothing",
+			lookup:     LookupConfig{Key: `log.attributes["user.id"]`},
+			key:        "scalar",
+			wantRecord: map[string]any{"user.id": "scalar"},
+		},
 	}
 
-	require.Equal(t, expectedMap, sourceMap.AsRaw())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			factory := NewFactoryWithOptions(WithSources(mockMapSourceFactory(mappings)))
+			cfg := &Config{
+				Source:  SourceConfig{Type: "mockmap"},
+				Lookups: []LookupConfig{tt.lookup},
+			}
+			require.NoError(t, cfg.Validate())
+
+			sink := &consumertest.LogsSink{}
+			proc, err := factory.CreateLogs(t.Context(), processortest.NewNopSettings(metadata.Type), cfg, sink)
+			require.NoError(t, err)
+			require.NoError(t, proc.Start(t.Context(), componenttest.NewNopHost()))
+			defer func() { _ = proc.Shutdown(t.Context()) }()
+
+			logs := plog.NewLogs()
+			rl := logs.ResourceLogs().AppendEmpty()
+			rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Attributes().PutStr("user.id", tt.key)
+
+			require.NoError(t, proc.ConsumeLogs(t.Context(), logs))
+
+			out := sink.AllLogs()[0].ResourceLogs().At(0)
+			assert.Equal(t, tt.wantRecord, out.ScopeLogs().At(0).LogRecords().At(0).Attributes().AsRaw())
+			wantResource := tt.wantResource
+			if wantResource == nil {
+				wantResource = map[string]any{}
+			}
+			assert.Equal(t, wantResource, out.Resource().Attributes().AsRaw())
+		})
+	}
 }
 
-func TestShutdownBeforeStart(t *testing.T) {
-	processor := lookupProcessor{
-		wg:     &sync.WaitGroup{},
-		logger: zap.NewNop(),
+// TestProcessorAddAllFieldsCSVExcludeKey covers the common CSV case: write
+// every column of the matched row except the key column.
+func TestProcessorAddAllFieldsCSVExcludeKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "stores.csv")
+	require.NoError(t, os.WriteFile(path, []byte("store_id,store_state,region\n1010,closed_store,NL\n"), 0o600))
+
+	cfg := &Config{
+		Source: SourceConfig{Type: "csv", Config: map[string]any{"path": path, "key_column": "store_id"}},
+		Lookups: []LookupConfig{{
+			Key:           `resource.attributes["store_id"]`,
+			ExcludeFields: []string{"store_id"},
+		}},
 	}
-	require.NotPanics(t, func() {
-		processor.shutdown(context.Background())
-	})
+	require.NoError(t, cfg.Validate())
+
+	sink := &consumertest.LogsSink{}
+	proc, err := NewFactory().CreateLogs(t.Context(), processortest.NewNopSettings(metadata.Type), cfg, sink)
+	require.NoError(t, err)
+	require.NoError(t, proc.Start(t.Context(), componenttest.NewNopHost()))
+	defer func() { _ = proc.Shutdown(t.Context()) }()
+
+	logs := plog.NewLogs()
+	rl := logs.ResourceLogs().AppendEmpty()
+	rl.Resource().Attributes().PutStr("store_id", "1010")
+	rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+
+	require.NoError(t, proc.ConsumeLogs(t.Context(), logs))
+
+	assert.Equal(t,
+		map[string]any{"store_state": "closed_store", "region": "NL"},
+		sink.AllLogs()[0].ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Attributes().AsRaw(),
+	)
 }
 
-// createTestCSVFile is a helper function to create a CSV file from a map
-func createTestCSVFile(t *testing.T, contents map[string]any) string {
-	tempDir := t.TempDir()
-	filePath := tempDir + "/test.csv"
-	file, err := os.Create(filePath)
-	require.NoError(t, err)
-	defer file.Close()
-
-	writer := csv.NewWriter(file)
-	defer writer.Flush()
-
-	headers := make([]string, 0, len(contents))
-	for k := range contents {
-		headers = append(headers, k)
+func TestProcessorBodyContext(t *testing.T) {
+	mappings := map[string]any{
+		"user001": map[string]any{"name": "Alice Johnson", "role": "admin"},
 	}
 
-	err = writer.Write(headers)
-	require.NoError(t, err)
-
-	values := make([]string, 0, len(contents))
-	for _, k := range headers {
-		values = append(values, fmt.Sprintf("%v", contents[k]))
+	tests := []struct {
+		name       string
+		lookup     LookupConfig
+		body       func(pcommon.Value)
+		wantBody   any
+		wantRecord map[string]any
+	}{
+		{
+			name:   "add all fields into map body",
+			lookup: LookupConfig{Key: `log.body["user.id"]`, Context: ContextBody, ExcludeFields: []string{"role"}},
+			body: func(v pcommon.Value) {
+				v.SetEmptyMap().PutStr("user.id", "user001")
+			},
+			wantBody:   map[string]any{"user.id": "user001", "name": "Alice Johnson"},
+			wantRecord: map[string]any{},
+		},
+		{
+			name: "attribute mapping into map body",
+			lookup: LookupConfig{
+				Key: `log.attributes["user.id"]`,
+				Attributes: []AttributeMapping{
+					{Source: "name", Destination: "user.name", Context: ContextBody},
+					{Source: "role", Destination: "user.role"},
+				},
+			},
+			body: func(v pcommon.Value) {
+				v.SetEmptyMap().PutStr("msg", "hello")
+			},
+			wantBody:   map[string]any{"msg": "hello", "user.name": "Alice Johnson"},
+			wantRecord: map[string]any{"user.id": "user001", "user.role": "admin"},
+		},
+		{
+			name: "string body is left alone",
+			lookup: LookupConfig{
+				Key: `log.attributes["user.id"]`,
+				Attributes: []AttributeMapping{
+					{Source: "name", Destination: "user.name", Context: ContextBody},
+					{Source: "role", Destination: "user.role"},
+				},
+			},
+			body: func(v pcommon.Value) {
+				v.SetStr("hello")
+			},
+			wantBody:   "hello",
+			wantRecord: map[string]any{"user.id": "user001", "user.role": "admin"},
+		},
+		{
+			name:   "add all fields with string body writes nothing",
+			lookup: LookupConfig{Key: `log.attributes["user.id"]`, Context: ContextBody},
+			body: func(v pcommon.Value) {
+				v.SetStr("hello")
+			},
+			wantBody:   "hello",
+			wantRecord: map[string]any{"user.id": "user001"},
+		},
 	}
 
-	err = writer.Write(values)
-	require.NoError(t, err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			factory := NewFactoryWithOptions(WithSources(mockMapSourceFactory(mappings)))
+			cfg := &Config{
+				Source:  SourceConfig{Type: "mockmap"},
+				Lookups: []LookupConfig{tt.lookup},
+			}
+			require.NoError(t, cfg.Validate())
 
-	return filePath
+			sink := &consumertest.LogsSink{}
+			proc, err := factory.CreateLogs(t.Context(), processortest.NewNopSettings(metadata.Type), cfg, sink)
+			require.NoError(t, err)
+			require.NoError(t, proc.Start(t.Context(), componenttest.NewNopHost()))
+			defer func() { _ = proc.Shutdown(t.Context()) }()
+
+			logs := plog.NewLogs()
+			lr := logs.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty()
+			tt.body(lr.Body())
+			if tt.lookup.Key == `log.attributes["user.id"]` {
+				lr.Attributes().PutStr("user.id", "user001")
+			}
+
+			require.NoError(t, proc.ConsumeLogs(t.Context(), logs))
+
+			out := sink.AllLogs()[0].ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+			assert.Equal(t, tt.wantBody, out.Body().AsRaw())
+			assert.Equal(t, tt.wantRecord, out.Attributes().AsRaw())
+		})
+	}
 }

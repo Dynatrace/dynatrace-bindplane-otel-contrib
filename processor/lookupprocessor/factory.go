@@ -1,126 +1,428 @@
-// Copyright  Dynatrace LLC
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//      http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
 
-package lookupprocessor
+package lookupprocessor // import "github.com/dynatrace/dynatrace-bindplane-otel-contrib/processor/lookupprocessor"
 
 import (
 	"context"
-	"errors"
+	"fmt"
+	"maps"
 	"time"
 
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/confmap"
 	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/processor"
 	"go.opentelemetry.io/collector/processor/processorhelper"
+
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/processor/lookupprocessor/internal/metadata"
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/processor/lookupprocessor/internal/source/api"
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/processor/lookupprocessor/internal/source/csv"
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/processor/lookupprocessor/internal/source/dns"
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/processor/lookupprocessor/internal/source/json"
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/processor/lookupprocessor/internal/source/noop"
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/processor/lookupprocessor/internal/source/redis"
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/processor/lookupprocessor/internal/source/yaml"
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/processor/lookupprocessor/lookupsource"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/ottldatapoint"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/ottllog"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/ottlspan"
+	xprofilefuncs "github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/contexts/xprofile/ottlfuncs"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/ottlfuncs"
+	xottlfuncs "github.com/open-telemetry/opentelemetry-collector-contrib/pkg/ottl/xottl/ottlfuncs"
 )
 
-var componentType = component.MustNewType("lookup")
+var processorCapabilities = consumer.Capabilities{MutatesData: true}
 
-const stability = component.StabilityLevelAlpha
+// Type is the lookup processor component type.
+var Type = metadata.Type
 
-var (
-	consumerCapabilities = consumer.Capabilities{MutatesData: true}
-	errInvalidConfigType = errors.New("config is not of type lookupprocessor.Config")
-)
+// FactoryOption configures a factory created by NewFactoryWithOptions.
+type FactoryOption func(*lookupProcessorFactory)
 
-// NewFactory creates a new factory with the default configuration.
+// WithSources registers custom source factories and removes the built-in
+// sources (noop, yaml, csv, dns), so only explicitly registered sources are
+// available. Subsequent calls merge with the previously registered sources.
+// (Same pattern as transform processor's WithXxxFunctions)
+//
+// Sources registered with WithAdditionalSources are kept regardless of the
+// order in which the two options are applied.
+//
+// Example:
+//
+//	lookupprocessor.NewFactoryWithOptions(
+//	    lookupprocessor.WithSources(httplookup.NewFactory()),
+//	)
+func WithSources(factories ...lookupsource.SourceFactory) FactoryOption {
+	return func(f *lookupProcessorFactory) {
+		f.defaultSourcesOverridden = true
+		f.registerSources(factories)
+	}
+}
+
+// WithAdditionalSources registers custom source factories alongside the
+// built-in sources instead of replacing them. A factory whose type matches a
+// built-in source replaces that built-in. When the same type is registered more
+// than once, by either WithAdditionalSources or WithSources, the last
+// registration wins.
+//
+// Example:
+//
+//	lookupprocessor.NewFactoryWithOptions(
+//	    lookupprocessor.WithAdditionalSources(httplookup.NewFactory()),
+//	)
+func WithAdditionalSources(factories ...lookupsource.SourceFactory) FactoryOption {
+	return func(f *lookupProcessorFactory) {
+		f.registerSources(factories)
+	}
+}
+
+type lookupProcessorFactory struct {
+	// sources is the effective set of sources, built once all options are applied.
+	sources                  map[string]lookupsource.SourceFactory
+	customSources            map[string]lookupsource.SourceFactory
+	defaultSourcesOverridden bool
+	sharedSources            *sharedSources
+}
+
+func (f *lookupProcessorFactory) registerSources(factories []lookupsource.SourceFactory) {
+	for _, factory := range factories {
+		f.customSources[factory.Type()] = factory
+	}
+}
+
+func defaultSources() map[string]lookupsource.SourceFactory {
+	return map[string]lookupsource.SourceFactory{
+		"noop":  noop.NewFactory(),
+		"yaml":  yaml.NewFactory(),
+		"json":  json.NewFactory(),
+		"csv":   csv.NewFactory(),
+		"dns":   dns.NewFactory(),
+		"redis": redis.NewFactory(),
+		"api":   api.NewFactory(),
+	}
+}
+
+// NewFactory creates a factory for the lookup processor with the built-in sources.
 func NewFactory() processor.Factory {
+	return NewFactoryWithOptions()
+}
+
+// NewFactoryWithOptions creates a lookup processor factory with custom sources.
+//
+// Example (third-party HTTP source):
+//
+//	import (
+//	    "github.com/dynatrace/dynatrace-bindplane-otel-contrib/processor/lookupprocessor"
+//	    "github.com/user/otel-lookup-http/httplookup"
+//	)
+//
+//	factories.Processors[lookupprocessor.Type] = lookupprocessor.NewFactoryWithOptions(
+//	    lookupprocessor.WithSources(httplookup.NewFactory()),
+//	)
+func NewFactoryWithOptions(options ...FactoryOption) processor.Factory {
+	f := &lookupProcessorFactory{
+		customSources: make(map[string]lookupsource.SourceFactory),
+		sharedSources: newSharedSources(),
+	}
+	for _, opt := range options {
+		opt(f)
+	}
+	f.sources = defaultSources()
+	if f.defaultSourcesOverridden {
+		clear(f.sources)
+	}
+	maps.Copy(f.sources, f.customSources)
+
 	return processor.NewFactory(
-		componentType,
-		createDefaultConfig,
-		processor.WithTraces(createTracesProcessor, stability),
-		processor.WithLogs(createLogsProcessor, stability),
-		processor.WithMetrics(createMetricsProcessor, stability),
+		metadata.Type,
+		f.createDefaultConfig,
+		processor.WithLogs(f.createLogsProcessor, metadata.LogsStability),
+		processor.WithTraces(f.createTracesProcessor, metadata.TracesStability),
+		processor.WithMetrics(f.createMetricsProcessor, metadata.MetricsStability),
 	)
 }
 
-func createDefaultConfig() component.Config {
+func (f *lookupProcessorFactory) createDefaultConfig() component.Config {
 	return &Config{
-		CacheEnabled:    true,
-		CacheTTL:        5 * time.Minute,
-		CacheMaxEntries: defaultCacheMaxEntries,
+		sources: f.sources,
+		Source: SourceConfig{
+			Type: "noop",
+		},
+		BackgroundStart: BackgroundStartConfig{
+			RetryInterval: 30 * time.Second,
+		},
 	}
 }
 
-func createTracesProcessor(
+func (f *lookupProcessorFactory) createLogsProcessor(
 	ctx context.Context,
 	set processor.Settings,
 	cfg component.Config,
-	nextConsumer consumer.Traces,
-) (processor.Traces, error) {
-	lookupCfg, ok := cfg.(*Config)
-	if !ok {
-		return nil, errInvalidConfigType
-	}
-
-	p := newLookupProcessor(lookupCfg, set.ID, signalTraces, set.Logger)
-	return processorhelper.NewTraces(
-		ctx,
-		set,
-		cfg,
-		nextConsumer,
-		p.processTraces,
-		processorhelper.WithCapabilities(consumerCapabilities),
-		processorhelper.WithStart(p.start),
-		processorhelper.WithShutdown(p.shutdown),
-	)
-}
-
-func createLogsProcessor(
-	ctx context.Context,
-	set processor.Settings,
-	cfg component.Config,
-	nextConsumer consumer.Logs,
+	next consumer.Logs,
 ) (processor.Logs, error) {
-	lookupCfg, ok := cfg.(*Config)
-	if !ok {
-		return nil, errInvalidConfigType
+	resolved, lookupConfigs, batchErr, err := f.resolve(cfg.(*Config), signalLogs)
+	if err != nil {
+		return nil, err
 	}
 
-	p := newLookupProcessor(lookupCfg, set.ID, signalLogs, set.Logger)
+	parser, err := ottllog.NewParser(
+		xottlfuncs.WithExperimentalConverters(xprofilefuncs.WithProfileConverters(ottlfuncs.StandardConverters[*ottllog.TransformContext]())),
+		set.TelemetrySettings,
+		ottllog.EnablePathContextNames(),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create OTTL parser: %w", err)
+	}
+
+	lookups, err := parseLookups(parser, lookupConfigs)
+	if err != nil {
+		return nil, err
+	}
+
+	// Acquire the source after everything that can fail, so a processor
+	// that fails to build does not hold the shared source.
+	source, err := f.acquireSource(ctx, set, cfg.(*Config), &resolved.Config)
+	if err != nil {
+		return nil, err
+	}
+
+	proc := &logsLookupProcessor{newLookupProcessor[*ottllog.TransformContext](source, lookups, set.Logger)}
+	proc.batchErr = batchErr
+
 	return processorhelper.NewLogs(
 		ctx,
 		set,
 		cfg,
-		nextConsumer,
-		p.processLogs,
-		processorhelper.WithCapabilities(consumerCapabilities),
-		processorhelper.WithStart(p.start),
-		processorhelper.WithShutdown(p.shutdown),
+		next,
+		proc.processLogs,
+		processorhelper.WithCapabilities(processorCapabilities),
+		processorhelper.WithStart(proc.Start),
+		processorhelper.WithShutdown(proc.Shutdown),
 	)
 }
 
-func createMetricsProcessor(
+func (f *lookupProcessorFactory) createTracesProcessor(
 	ctx context.Context,
 	set processor.Settings,
 	cfg component.Config,
-	nextConsumer consumer.Metrics,
-) (processor.Metrics, error) {
-	lookupCfg, ok := cfg.(*Config)
-	if !ok {
-		return nil, errInvalidConfigType
+	next consumer.Traces,
+) (processor.Traces, error) {
+	resolved, lookupConfigs, batchErr, err := f.resolve(cfg.(*Config), signalTraces)
+	if err != nil {
+		return nil, err
 	}
 
-	p := newLookupProcessor(lookupCfg, set.ID, signalMetrics, set.Logger)
+	parser, err := ottlspan.NewParser(
+		xottlfuncs.WithExperimentalConverters(xprofilefuncs.WithProfileConverters(ottlfuncs.StandardConverters[*ottlspan.TransformContext]())),
+		set.TelemetrySettings,
+		ottlspan.EnablePathContextNames(),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create OTTL parser: %w", err)
+	}
+
+	lookups, err := parseLookups(parser, lookupConfigs)
+	if err != nil {
+		return nil, err
+	}
+
+	// Acquire the source after everything that can fail, so a processor
+	// that fails to build does not hold the shared source.
+	source, err := f.acquireSource(ctx, set, cfg.(*Config), &resolved.Config)
+	if err != nil {
+		return nil, err
+	}
+
+	proc := &tracesLookupProcessor{newLookupProcessor[*ottlspan.TransformContext](source, lookups, set.Logger)}
+	proc.batchErr = batchErr
+
+	return processorhelper.NewTraces(
+		ctx,
+		set,
+		cfg,
+		next,
+		proc.processTraces,
+		processorhelper.WithCapabilities(processorCapabilities),
+		processorhelper.WithStart(proc.Start),
+		processorhelper.WithShutdown(proc.Shutdown),
+	)
+}
+
+func (f *lookupProcessorFactory) createMetricsProcessor(
+	ctx context.Context,
+	set processor.Settings,
+	cfg component.Config,
+	next consumer.Metrics,
+) (processor.Metrics, error) {
+	resolved, lookupConfigs, batchErr, err := f.resolve(cfg.(*Config), signalMetrics)
+	if err != nil {
+		return nil, err
+	}
+
+	parser, err := ottldatapoint.NewParser(
+		xottlfuncs.WithExperimentalConverters(xprofilefuncs.WithProfileConverters(ottlfuncs.StandardConverters[*ottldatapoint.TransformContext]())),
+		set.TelemetrySettings,
+		ottldatapoint.EnablePathContextNames(),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create OTTL parser: %w", err)
+	}
+
+	lookups, err := parseLookups(parser, lookupConfigs)
+	if err != nil {
+		return nil, err
+	}
+
+	// Acquire the source after everything that can fail, so a processor
+	// that fails to build does not hold the shared source.
+	source, err := f.acquireSource(ctx, set, cfg.(*Config), &resolved.Config)
+	if err != nil {
+		return nil, err
+	}
+
+	proc := &metricsLookupProcessor{newLookupProcessor[*ottldatapoint.TransformContext](source, lookups, set.Logger)}
+	proc.batchErr = batchErr
+
 	return processorhelper.NewMetrics(
 		ctx,
 		set,
 		cfg,
-		nextConsumer,
-		p.processMetrics,
-		processorhelper.WithCapabilities(consumerCapabilities),
-		processorhelper.WithStart(p.start),
-		processorhelper.WithShutdown(p.shutdown),
+		next,
+		proc.processMetrics,
+		processorhelper.WithCapabilities(processorCapabilities),
+		processorhelper.WithStart(proc.Start),
+		processorhelper.WithShutdown(proc.Shutdown),
 	)
+}
+
+// resolve translates cfg into the upstream shape for a processor of the given
+// signal. A flat lookup that cannot run on this signal (body on traces or
+// metrics) does not fail creation: as in the Bindplane lookup processor, every
+// batch fails with batchErr instead, so the other pipelines keep running.
+func (f *lookupProcessorFactory) resolve(
+	cfg *Config,
+	signal string,
+) (resolved *resolvedConfig, lookups []LookupConfig, batchErr, err error) {
+	resolved, err = cfg.resolve(f.sources)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	lookups, batchErr = resolved.lookupsFor(signal)
+	if batchErr != nil {
+		return resolved, nil, batchErr, nil
+	}
+	if signal != signalLogs {
+		if err := rejectBodyContext(lookups); err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	return resolved, lookups, nil, nil
+}
+
+// rejectBodyContext returns an error if any lookup or mapping writes to the
+// body context, which only logs have. Config.Validate cannot check this because
+// it does not know which pipelines the processor is used in.
+func rejectBodyContext(lookups []LookupConfig) error {
+	for i := range lookups {
+		lookup := &lookups[i]
+		if lookup.GetContext() == ContextBody {
+			return fmt.Errorf("lookups[%d]: context %q is only supported for logs", i, ContextBody)
+		}
+		for j := range lookup.Attributes {
+			if lookup.Attributes[j].Context == ContextBody {
+				return fmt.Errorf("lookups[%d].attributes[%d]: context %q is only supported for logs", i, j, ContextBody)
+			}
+		}
+	}
+	return nil
+}
+
+// parsedLookup holds a lookup config with its pre-parsed OTTL key expression.
+type parsedLookup[T any] struct {
+	keyExpr       *ottl.ValueExpression[T]
+	context       ContextID
+	attributes    []AttributeMapping
+	excludeFields []string
+
+	stringKeyOnly bool
+	perResource   bool
+}
+
+func parseLookups[T any](parser ottl.Parser[T], configs []LookupConfig) ([]parsedLookup[T], error) {
+	lookups := make([]parsedLookup[T], len(configs))
+	for i, cfg := range configs {
+		keyExpr, err := parser.ParseValueExpression(cfg.Key)
+		if err != nil {
+			return nil, fmt.Errorf("lookups[%d]: failed to parse key expression %q: %w", i, cfg.Key, err)
+		}
+		lookups[i] = parsedLookup[T]{
+			keyExpr:       keyExpr,
+			context:       cfg.GetContext(),
+			attributes:    cfg.Attributes,
+			excludeFields: cfg.ExcludeFields,
+
+			stringKeyOnly: cfg.stringKeyOnly,
+			perResource:   cfg.perResource,
+		}
+	}
+	return lookups, nil
+}
+
+// acquireSource returns the source shared by every processor built for this
+// component instance, creating it for the first one.
+func (f *lookupProcessorFactory) acquireSource(
+	ctx context.Context,
+	set processor.Settings,
+	key *Config,
+	cfg *Config,
+) (lookupsource.Source, error) {
+	return f.sharedSources.acquire(sharedSourceKey{id: set.ID, cfg: key}, func() (lookupsource.Source, error) {
+		return f.createSource(ctx, set, cfg)
+	})
+}
+
+func (f *lookupProcessorFactory) createSource(
+	ctx context.Context,
+	set processor.Settings,
+	cfg *Config,
+) (lookupsource.Source, error) {
+	sourceType := cfg.Source.Type
+	if sourceType == "" {
+		sourceType = "noop"
+	}
+
+	factory, ok := f.sources[sourceType]
+	if !ok {
+		return nil, fmt.Errorf("unknown source type %q", sourceType)
+	}
+
+	// Decode the raw source config captured by mapstructure's ",remain" tag
+	// into the source's typed config struct. See SourceConfig for why this
+	// is deferred to factory time rather than config unmarshal time. confmap
+	// is used so collector config types (configopaque.MapList,
+	// configoptional.Optional, ...) decode through their own Unmarshal.
+	sourceCfg := factory.CreateDefaultConfig()
+	if len(cfg.Source.Config) > 0 {
+		if err := confmap.NewFromStringMap(cfg.Source.Config).Unmarshal(sourceCfg); err != nil {
+			return nil, fmt.Errorf("failed to decode config for source %q: %w", sourceType, err)
+		}
+	}
+
+	if err := sourceCfg.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid config for source %q: %w", sourceType, err)
+	}
+
+	createSettings := lookupsource.CreateSettings{
+		TelemetrySettings: set.TelemetrySettings,
+		BuildInfo:         set.BuildInfo,
+		ID:                set.ID,
+	}
+
+	source, err := factory.CreateSource(ctx, createSettings, sourceCfg)
+	if err != nil || !cfg.BackgroundStart.Enabled {
+		return source, err
+	}
+	return newBackgroundSource(source, cfg.BackgroundStart.RetryInterval, set.Logger), nil
 }
