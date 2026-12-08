@@ -33,6 +33,7 @@ Unlike the `azureblobrehydrationreceiver` which is a one-time rehydration receiv
    - It streams blobs from Azure Blob Storage in the specified container
    - Each blob path is parsed to extract the timestamp and telemetry type
    - Blobs within the time window and matching the receiver's telemetry type are downloaded and processed (append-growable formats can be read incrementally when `enable_incremental_read` is set; see [Incremental reading](#incremental-reading-of-append-growable-blobs))
+   - With a storage extension and `enable_incremental_read`, each blob's progress is saved soon after that blob finishes, so a crash mid-poll does not re-send blobs already done (`otlp`, `text` without `enable_per_line_text`, and every format with `enable_incremental_read` off still re-send them)
    - The checkpoint is updated with the current poll time and processed blobs
 4. The cycle repeats continuously until the collector is shut down.
 
@@ -88,6 +89,10 @@ The receiver uses a checkpoint to track:
 - `Progress`: for the append-growable formats, the per-blob read offset, leading-byte fingerprint, and last-modified time used for [incremental reading](#incremental-reading-of-append-growable-blobs).
 
 This prevents duplicate processing and, with a storage extension, preserves incremental read progress across collector restarts.
+
+Between checkpoint saves, per-blob progress is stored under extra `<checkpoint key>_journal_<epoch>_<seq>` keys, which are folded into the checkpoint and deleted at the end of each poll, even one whose listing fails, and mid-poll every 4096 entries. A poll whose `root_folder` glob fails to expand lists nothing and folds nothing.
+
+Downgrading to a version without this leaves any such keys in storage, and so does a checkpoint that fails to load, since its epoch is then unknown. They are harmless, and deleting the storage extension's directory clears them (along with the checkpoint).
 
 ## Internal Telemetry
 
@@ -393,7 +398,7 @@ service:
 
 When the collector restarts:
 
-1. **With Storage Extension**: The receiver loads the checkpoint and resumes polling from the `LastPollTime`. This ensures no data is missed or duplicated.
+1. **With Storage Extension**: The receiver loads the checkpoint and resumes polling from the `LastPollTime`, so no data is missed. A crash can re-send blobs read after the last saved progress (at-least-once).
 2. **Without Storage Extension**: The receiver starts fresh with no checkpoint, using `initial_lookback` to determine the starting point. This may result in duplicate processing of recent data.
 
 For production deployments, **always use a storage extension** to maintain state across restarts.
