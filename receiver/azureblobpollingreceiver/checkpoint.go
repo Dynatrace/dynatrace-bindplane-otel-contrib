@@ -51,11 +51,15 @@ type BlobProgress struct {
 	// than re-reading from the start; like Quarantined it is not re-flushed and prunes at the horizon.
 	Sealed bool `json:"sealed,omitempty"`
 
-	// LastReadError (with Offset 0) marks a blob no read has completed, keeping it visible so its drop is
-	// logged with this reason if it ages out so; a gzip entry's WholeSent may still record batches a failed
-	// read delivered. With Offset > 0 it marks a read that sent only some batches, so the mtime gate
-	// re-reads the rest. A successful read overwrites the entry, clearing it.
+	// LastReadError, when set, makes the mtime gate re-read the blob every poll. At Offset 0 no read has
+	// completed, so an age-out logs the drop with this reason and skips the flush/delete (a gzip entry's
+	// WholeSent may still record batches a failed read delivered). At Offset > 0 a read sent only some
+	// batches; the rest is re-read. Every later progress save but a failed read's clears it.
 	LastReadError string `json:"last_read_error,omitempty"`
+
+	// ReadInProgress marks an entry saved mid-read (at any offset), so the mtime gate resumes the read.
+	// Each mid-read save, a mid-read shrink's included, sets it. Every other save clears it.
+	ReadInProgress bool `json:"read_in_progress,omitempty"`
 
 	// WholeSent is the decompressed bytes a failed whole (gzip) read delivered, and WholeETag the
 	// blob's ETag then; only a retry with the same non-empty ETag resumes after WholeSent.

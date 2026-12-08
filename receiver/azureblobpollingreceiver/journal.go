@@ -45,7 +45,8 @@ const journalFlushMax = 512
 // progressJournal saves each blob's progress as its own small entry between checkpoint saves, so a
 // crash mid-poll keeps finished blobs. Storage can't list keys, so entries are numbered per epoch and
 // found by probing; each fold bumps the checkpoint's epoch, retiring the folded entries.
-// Blob goroutines only queue names; one writer batches each name's latest progress, so replay never ends on an older value.
+// Blob goroutines only queue names; one writer batches each name's latest progress (or a tombstone once it is
+// removed), so replay never ends on an older value.
 type progressJournal struct {
 	batch  storageclient.Batcher
 	prefix string
@@ -105,6 +106,8 @@ func newPurgeJournal(b storageclient.Batcher, prefix string, logger *zap.Logger)
 type journalEntry struct {
 	Name     string       `json:"name"`
 	Progress BlobProgress `json:"progress"`
+	// Removed is a tombstone: replay drops the blob's entry.
+	Removed bool `json:"removed,omitempty"`
 }
 
 // Marshal implements storageclient.StorageData, which lets tests seed entries through SaveStorageData.
@@ -226,19 +229,13 @@ func (j *progressJournal) write(names []string, epoch uint64, next *uint64) erro
 	ops := make([]*storage.Operation, 0, len(names))
 	for _, name := range names {
 		prog, ok := j.read(name)
-		if !ok {
-			continue
-		}
-		e := journalEntry{Name: name, Progress: prog}
+		e := journalEntry{Name: name, Progress: prog, Removed: !ok}
 		data, err := e.Marshal()
 		if err != nil {
 			return err
 		}
 		ops = append(ops, storage.SetOperation(journalKey(j.prefix, epoch, *next), data))
 		*next++
-	}
-	if len(ops) == 0 {
-		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), journalWriteTimeout)
 	defer cancel()
@@ -270,7 +267,11 @@ func (j *progressJournal) replay(ctx context.Context, cp *PollingCheckPoint) err
 		if e.Name == "" {
 			return fmt.Errorf("blob progress journal entry %d has no blob name", j.seq)
 		}
-		cp.UpdateProgress(e.Name, e.Progress)
+		if e.Removed {
+			cp.RemoveProgress(e.Name)
+		} else {
+			cp.UpdateProgress(e.Name, e.Progress)
+		}
 		j.seq++
 	}
 }

@@ -104,9 +104,10 @@ type BlobClient interface {
 	// DownloadBlobRange downloads count bytes of the blob starting at the given
 	// byte offset and returns them. A count of 0 reads from the offset to the
 	// blob's current end. It is used for incremental reads of append-growable
-	// blobs (offset>0, count 0) and for reading a leading fingerprint (offset 0,
-	// count N). total is the blob's full current size (-1 if unknown), which the
-	// identity read uses to spot a replacement shorter than the stored offset.
+	// blobs in bounded chunks (offset, count = chunk size) and for reading a
+	// leading fingerprint (offset 0, count N). total is the blob's full current
+	// size (-1 if unknown), which bounds the chunked read and lets the identity
+	// read spot a replacement shorter than the stored offset.
 	DownloadBlobRange(ctx context.Context, container, blobPath string, offset, count int64) (data []byte, total int64, err error)
 
 	// DeleteBlob deletes the blob in the specified container
@@ -292,12 +293,13 @@ func (a *AzureClient) download(ctx context.Context, container, blobPath string, 
 	if err != nil {
 		return nil, 0, fmt.Errorf("read blob stream: %w", err)
 	}
-	return data, blobTotalSize(resp.ContentRange, resp.ContentLength), nil
+	return data, blobTotalSize(resp.ContentRange, resp.ContentLength, opts.Range.Offset != 0 || opts.Range.Count != 0), nil
 }
 
-// blobTotalSize returns the blob's full size (not the returned byte count): a ranged read's
-// "Content-Range: bytes a-b/total", else a full read's Content-Length, else -1 for unknown.
-func blobTotalSize(contentRange *string, contentLength *int64) int64 {
+// blobTotalSize returns the blob's full size (not the returned byte count): the total of
+// "Content-Range: bytes a-b/total", else a full read's Content-Length, else -1 for unknown. A ranged
+// read's Content-Length is only the range's length, so it never stands in for the total.
+func blobTotalSize(contentRange *string, contentLength *int64, ranged bool) int64 {
 	if contentRange != nil {
 		if slash := strings.LastIndex(*contentRange, "/"); slash >= 0 {
 			if total, err := strconv.ParseInt(strings.TrimSpace((*contentRange)[slash+1:]), 10, 64); err == nil {
@@ -305,7 +307,7 @@ func blobTotalSize(contentRange *string, contentLength *int64) int64 {
 			}
 		}
 	}
-	if contentLength != nil {
+	if contentLength != nil && !ranged {
 		return *contentLength
 	}
 	return -1
