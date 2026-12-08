@@ -19,12 +19,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"testing"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
 	"github.com/stretchr/testify/mock"
@@ -161,9 +163,42 @@ func TestDownloadBlobStream(t *testing.T) {
 		resp.Body = io.NopCloser(bytes.NewReader(testData))
 		mockClient.On("DownloadStream", mock.Anything, container, blobPath, mock.Anything).Return(resp, nil)
 
-		data, err := client.DownloadBlobStream(ctx, container, blobPath)
+		data, err := client.DownloadBlobStream(ctx, container, blobPath, "")
 		require.NoError(t, err)
 		require.Equal(t, testData, data)
+	})
+
+	t.Run("an etag makes the read conditional on it", func(t *testing.T) {
+		mockClient := &mockAzureClient{}
+		client := &AzureClient{azClient: mockClient, logger: zap.NewNop()}
+
+		var opts []*azblob.DownloadStreamOptions
+		mockClient.On("DownloadStream", mock.Anything, container, blobPath, mock.Anything).
+			Run(func(args mock.Arguments) { opts = append(opts, args.Get(3).(*azblob.DownloadStreamOptions)) }).
+			Return(azblob.DownloadStreamResponse{DownloadResponse: blob.DownloadResponse{Body: io.NopCloser(bytes.NewReader(nil))}}, nil)
+
+		_, err := client.DownloadBlobStream(ctx, container, blobPath, "e1")
+		require.NoError(t, err)
+		_, err = client.DownloadBlobStream(ctx, container, blobPath, "")
+		require.NoError(t, err)
+		require.Len(t, opts, 2)
+		require.NotNil(t, opts[0].AccessConditions)
+		require.NotNil(t, opts[0].AccessConditions.ModifiedAccessConditions)
+		require.Equal(t, azcore.ETag("e1"), *opts[0].AccessConditions.ModifiedAccessConditions.IfMatch)
+		require.Nil(t, opts[1].AccessConditions, "an empty etag reads unconditionally")
+	})
+
+	t.Run("a failed etag precondition reports ErrBlobChanged", func(t *testing.T) {
+		mockClient := &mockAzureClient{}
+		client := &AzureClient{azClient: mockClient, logger: zap.NewNop()}
+
+		mockClient.On("DownloadStream", mock.Anything, container, blobPath, mock.Anything).
+			Return(azblob.DownloadStreamResponse{}, &azcore.ResponseError{ErrorCode: string(bloberror.ConditionNotMet), StatusCode: http.StatusPreconditionFailed})
+
+		data, err := client.DownloadBlobStream(ctx, container, blobPath, "e1")
+		require.ErrorIs(t, err, ErrBlobChanged)
+		require.Nil(t, data)
+		require.False(t, IsPermanentError(err), "a rewrite is retried, not quarantined")
 	})
 
 	t.Run("download error", func(t *testing.T) {
@@ -173,7 +208,7 @@ func TestDownloadBlobStream(t *testing.T) {
 		mockClient.On("DownloadStream", mock.Anything, container, blobPath, mock.Anything).
 			Return(azblob.DownloadStreamResponse{}, errors.New("network error"))
 
-		data, err := client.DownloadBlobStream(ctx, container, blobPath)
+		data, err := client.DownloadBlobStream(ctx, container, blobPath, "")
 		require.Error(t, err)
 		require.Nil(t, data)
 		require.Contains(t, err.Error(), "network error")
@@ -187,7 +222,7 @@ func TestDownloadBlobStream(t *testing.T) {
 		resp.Body = io.NopCloser(errReader{})
 		mockClient.On("DownloadStream", mock.Anything, container, blobPath, mock.Anything).Return(resp, nil)
 
-		data, err := client.DownloadBlobStream(ctx, container, blobPath)
+		data, err := client.DownloadBlobStream(ctx, container, blobPath, "")
 		require.Error(t, err)
 		require.Nil(t, data)
 		require.Contains(t, err.Error(), "read blob stream")
@@ -467,6 +502,29 @@ func TestStreamBlobs(t *testing.T) {
 		}
 		require.Empty(t, errChan)
 		require.ElementsMatch(t, []string{"a", "b", "c"}, got)
+	})
+
+	t.Run("carries each blob's ETag, empty when the listing has none", func(t *testing.T) {
+		mc := &mockAzureClient{}
+		client := &AzureClient{azClient: mc, logger: zap.NewNop(), batchSize: 2, pageSize: 1000}
+		tagged := blobItem("a", 1, lm)
+		etag := azcore.ETag("0x8D1")
+		tagged.Properties.ETag = &etag
+		mc.On("NewListBlobsFlatPager", "cont", mock.Anything).
+			Return(onePageFlatPager([]*container.BlobItem{tagged, blobItem("b", 2, lm)}))
+
+		blobChan := make(chan []*BlobInfo, 8)
+		doneChan := make(chan struct{})
+		client.StreamBlobs(context.Background(), "cont", nil, make(chan error, 1), blobChan, doneChan)
+
+		<-doneChan
+		got := map[string]string{}
+		for len(blobChan) > 0 {
+			for _, b := range <-blobChan {
+				got[b.Name] = b.ETag
+			}
+		}
+		require.Equal(t, map[string]string{"a": "0x8D1", "b": ""}, got)
 	})
 
 	t.Run("a pager fetch error is sent to errChan", func(t *testing.T) {

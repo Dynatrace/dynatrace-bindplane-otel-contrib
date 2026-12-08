@@ -278,7 +278,7 @@ var journalTestEpoch = uint64(journalTestNow.UnixNano())
 // newJournalTestReceiver builds an incremental records-json receiver on store, polling only once
 // (hour-long interval) at a fixed clock, so a test drives exactly one poll per Start.
 func newJournalTestReceiver(store storageclient.StorageClient, mc *azureblob.MockBlobClient, sink *consumertest.LogsSink) *pollingReceiver {
-	return &pollingReceiver{
+	r := &pollingReceiver{
 		logger: zap.NewNop(),
 		id:     component.MustNewID("azureblobpolling"),
 		cfg: &Config{
@@ -288,7 +288,6 @@ func newJournalTestReceiver(store storageclient.StorageClient, mc *azureblob.Moc
 		azureClient:        mc,
 		checkpointStore:    store,
 		supportedTelemetry: pipeline.SignalLogs,
-		consumer:           blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()),
 		pollInterval:       time.Hour,
 		initialLookback:    time.Hour,
 		revisitWindow:      defaultIncrementalRevisitWindow,
@@ -296,6 +295,7 @@ func newJournalTestReceiver(store storageclient.StorageClient, mc *azureblob.Moc
 		wg:                 &sync.WaitGroup{},
 		nowFn:              func() time.Time { return journalTestNow },
 	}
+	return r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()))
 }
 
 // startTestJournal opens r's journal on a fresh checkpoint and starts its writer.
