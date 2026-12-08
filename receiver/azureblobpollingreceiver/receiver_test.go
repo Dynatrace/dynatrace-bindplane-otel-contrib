@@ -1992,10 +1992,11 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 	t.Run("json: flushes an unterminated final line and deletes when configured", func(t *testing.T) {
 		mockClient := new(azureblob.MockBlobClient)
 		sink := new(consumertest.LogsSink)
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(10), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(10), int64(defaultReadChunkSize)).
 			Return([]byte(`{"final":true}`), -1, nil) // final line, no trailing newline
 		mockClient.EXPECT().DeleteBlob(mock.Anything, "c", "b.json").Return(nil)
 		r := &pollingReceiver{
+			checkpoint:  NewPollingCheckpoint(),
 			logger:      zap.NewNop(),
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatJSON, DeleteOnRead: true, EnableIncrementalRead: true},
 			azureClient: mockClient,
@@ -2016,7 +2017,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		// write is picked up. Mirrors the records-json protection.
 		mockClient := new(azureblob.MockBlobClient)
 		sink := new(consumertest.LogsSink)
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(10), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(10), int64(defaultReadChunkSize)).
 			Return([]byte(`{"a":1}`+"\n"+`{"c":3`), -1, nil) // one complete line + a truncated final object
 		cp := NewPollingCheckpoint()
 		r := &pollingReceiver{
@@ -2043,7 +2044,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		// truncated record, not emitted-as-nothing and then deleted under delete_on_read.
 		mockClient := new(azureblob.MockBlobClient)
 		sink := new(consumertest.LogsSink)
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(10), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(10), int64(defaultReadChunkSize)).
 			Return([]byte(`{"a":1}`+"\n"+`42`), -1, nil) // one complete object line + a valid non-object final line
 		cp := NewPollingCheckpoint()
 		r := &pollingReceiver{
@@ -2065,7 +2066,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		// The trailing valid line consumes downstream; a transient failure there must re-track
 		// (retry), not delete, so the tail isn't lost.
 		mc := new(azureblob.MockBlobClient)
-		mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(0)).
+		mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultReadChunkSize)).
 			Return([]byte(`{"b":2}`), -1, nil) // single valid line, no trailing newline
 		cp := NewPollingCheckpoint()
 		r := &pollingReceiver{
@@ -2087,7 +2088,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 	t.Run("text: flushes an unterminated final line per line at seal", func(t *testing.T) {
 		mockClient := new(azureblob.MockBlobClient)
 		sink := new(consumertest.LogsSink)
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.txt", int64(10), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.txt", int64(10), int64(defaultReadChunkSize)).
 			Return([]byte("last line, no trailing newline"), -1, nil)
 		mockClient.EXPECT().DeleteBlob(mock.Anything, "c", "b.txt").Return(nil).Maybe()
 		r := &pollingReceiver{
@@ -2105,7 +2106,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 
 	t.Run("text: a downstream consume failure at seal re-tracks, does not delete", func(t *testing.T) {
 		mc := new(azureblob.MockBlobClient)
-		mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.txt", int64(0), int64(0)).
+		mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.txt", int64(0), int64(defaultReadChunkSize)).
 			Return([]byte("a line\n"), -1, nil)
 		cp := NewPollingCheckpoint()
 		r := &pollingReceiver{
@@ -2130,10 +2131,11 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		// the stored offset) is still emitted before the blob is retired.
 		mockClient := new(azureblob.MockBlobClient)
 		sink := new(consumertest.LogsSink)
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(defaultReadChunkSize)).
 			Return([]byte(`,{"c":3}]}`), -1, nil) // one more record plus the closing footer
 		mockClient.EXPECT().DeleteBlob(mock.Anything, "c", "b.json").Return(nil)
 		r := &pollingReceiver{
+			checkpoint:  NewPollingCheckpoint(),
 			logger:      zap.NewNop(),
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, DeleteOnRead: true, EnableIncrementalRead: true},
 			azureClient: mockClient,
@@ -2152,10 +2154,11 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		// bytes", not a failure: nothing is emitted and the delete still proceeds.
 		mockClient := new(azureblob.MockBlobClient)
 		sink := new(consumertest.LogsSink)
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(42), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(42), int64(defaultReadChunkSize)).
 			Return(nil, -1, invalidRangeErr())
 		mockClient.EXPECT().DeleteBlob(mock.Anything, "c", "b.json").Return(nil)
 		r := &pollingReceiver{
+			checkpoint:  NewPollingCheckpoint(),
 			logger:      zap.NewNop(),
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatJSON, DeleteOnRead: true, EnableIncrementalRead: true},
 			azureClient: mockClient,
@@ -2174,6 +2177,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		mockClient := new(azureblob.MockBlobClient)
 		mockClient.EXPECT().DeleteBlob(mock.Anything, "c", "b.json.gz").Return(nil)
 		r := &pollingReceiver{
+			checkpoint:  NewPollingCheckpoint(),
 			logger:      zap.NewNop(),
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, DeleteOnRead: true, EnableIncrementalRead: true},
 			azureClient: mockClient,
@@ -2214,7 +2218,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 
 	t.Run("no delete when delete_on_read is off; the sealed entry is kept for resume", func(t *testing.T) {
 		mockClient := new(azureblob.MockBlobClient)
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(42), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(42), int64(defaultReadChunkSize)).
 			Return([]byte("   "), -1, nil) // whitespace-only tail, nothing to flush
 		cp := NewPollingCheckpoint()
 		r := &pollingReceiver{
@@ -2239,7 +2243,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		// delete_on_read would drop the unread tail permanently. The blob's progress
 		// is re-tracked so a later poll retries the flush.
 		mockClient := new(azureblob.MockBlobClient)
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(5), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(5), int64(defaultReadChunkSize)).
 			Return(nil, -1, errors.New("tail boom"))
 		r := &pollingReceiver{
 			logger:      zap.NewNop(),
@@ -2264,7 +2268,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		// re-tracked (not dropped from the checkpoint) so a later poll retries the delete;
 		// otherwise the undeleted blob leaks.
 		mockClient := new(azureblob.MockBlobClient)
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultReadChunkSize)).
 			Return([]byte("   "), -1, nil) // whitespace-only tail: flush succeeds with nothing to emit
 		mockClient.EXPECT().DeleteBlob(mock.Anything, "c", "b.json").Return(errors.New("delete boom"))
 		cp := NewPollingCheckpoint()
@@ -2290,7 +2294,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		// The blob was deleted externally between flush and delete, so DeleteBlob returns 404.
 		// Re-tracking would re-age and re-404 it every poll forever; drop the entry instead.
 		mockClient := new(azureblob.MockBlobClient)
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultReadChunkSize)).
 			Return([]byte("   "), -1, nil)
 		mockClient.EXPECT().DeleteBlob(mock.Anything, "c", "b.json").Return(blobNotFoundErr())
 		cp := NewPollingCheckpoint()
@@ -2313,7 +2317,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		// after it is stranded. Validating only the consumed==0 case would let the blob be
 		// deleted and drop {"b":2}, so the residue is checked here and the blob is kept.
 		mockClient := new(azureblob.MockBlobClient)
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(defaultReadChunkSize)).
 			Return([]byte(`,{"a":1},"scalar",{"b":2}]}`), -1, nil)
 		cp := NewPollingCheckpoint()
 		sink := new(consumertest.LogsSink)
@@ -2345,7 +2349,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		mockClient := new(azureblob.MockBlobClient)
 		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultFingerprintSize)).
 			Return([]byte(`{"records":[{"new":1}`), -1, nil) // head mismatches the stored fingerprint -> reset
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultReadChunkSize)).
 			Return([]byte(`{"records":[{"a":1},"scalar"]}`), -1, nil) // re-read from 0: valid prefix, then junk
 		cp := NewPollingCheckpoint()
 		sink := new(consumertest.LogsSink)
@@ -2373,7 +2377,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		// after maxFinalizeFailures polls it is quarantined so it stops erroring every poll.
 		permErr := &azcore.ResponseError{ErrorCode: string(bloberror.AuthorizationPermissionMismatch)}
 		mockClient := new(azureblob.MockBlobClient)
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(7), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(7), int64(defaultReadChunkSize)).
 			Return(nil, -1, permErr).Times(maxFinalizeFailures)
 		cp := NewPollingCheckpoint()
 		r := &pollingReceiver{
@@ -2408,7 +2412,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		// window (a sealed gzip/records blob's mtime never changes to re-trigger the read).
 		transientErr := &azcore.ResponseError{ErrorCode: string(bloberror.ServerBusy)}
 		mockClient := new(azureblob.MockBlobClient)
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(7), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(7), int64(defaultReadChunkSize)).
 			Return(nil, -1, transientErr)
 		cp := NewPollingCheckpoint()
 		r := &pollingReceiver{
@@ -2438,7 +2442,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		// grow the map: it counts toward quarantine and stops. Scenario: delete_on_read where
 		// DeleteBlob keeps failing on a non-permanent error (a leased blob, a 409).
 		mockClient := new(azureblob.MockBlobClient)
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultReadChunkSize)).
 			Return([]byte("   "), -1, nil).Times(maxFinalizeFailures) // whitespace: flush succeeds, nothing to emit
 		mockClient.EXPECT().DeleteBlob(mock.Anything, "c", "b.json").
 			Return(errors.New("lease id missing")).Times(maxFinalizeFailures)
@@ -2471,7 +2475,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		// A finalize interrupted by Shutdown fails with context.Canceled; that is not a blob
 		// problem, so it re-tracks for the next run without incrementing the failure counter.
 		mockClient := new(azureblob.MockBlobClient)
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(7), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(7), int64(defaultReadChunkSize)).
 			Return(nil, -1, context.Canceled)
 		cp := NewPollingCheckpoint()
 		r := &pollingReceiver{
@@ -2497,7 +2501,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		// attempt does increment FinalizeFailures, so a long-enough outage still ends in the logged
 		// give-up drop (settled #19); it is only the immediate quarantine that is avoided.
 		mockClient := new(azureblob.MockBlobClient)
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(defaultReadChunkSize)).
 			Return([]byte(`,{"c":3}]}`), -1, nil)
 		cp := NewPollingCheckpoint()
 		r := &pollingReceiver{
@@ -2529,7 +2533,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		mockClient := new(azureblob.MockBlobClient)
 		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultFingerprintSize)).
 			Return([]byte(`{"records":[{"new":1}`), -1, nil) // head mismatches the stored fingerprint
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultReadChunkSize)).
 			Return([]byte(`{"records":[{"new":1}]}`), -1, nil) // re-read from 0
 		mockClient.EXPECT().DeleteBlob(mock.Anything, "c", "b.json").Return(errors.New("delete boom"))
 		cp := NewPollingCheckpoint()
@@ -2553,7 +2557,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		// must advance past the flushed bytes; otherwise a later retry poll re-reads and
 		// re-emits the same tail. Offset 19, tail ",{\"c\":3}]}" emits {"c":3} (8 bytes) -> 27.
 		mockClient := new(azureblob.MockBlobClient)
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(defaultReadChunkSize)).
 			Return([]byte(`,{"c":3}]}`), -1, nil)
 		mockClient.EXPECT().DeleteBlob(mock.Anything, "c", "b.json").Return(errors.New("delete boom"))
 		cp := NewPollingCheckpoint()
@@ -2578,7 +2582,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		// With assume_append_only the seal flush does not issue the [0,fpSize) identity read
 		// even when a fingerprint is stored; only the tail read at the stored offset happens.
 		mockClient := new(azureblob.MockBlobClient)
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(defaultReadChunkSize)).
 			Return([]byte(`]}`), -1, nil) // footer only: clean seal, nothing to emit
 		mockClient.EXPECT().DeleteBlob(mock.Anything, "c", "b.json").Return(nil)
 		cp := NewPollingCheckpoint()
@@ -2604,7 +2608,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		// means "nothing to flush" rather than a retryable failure, so the delete
 		// (a harmless no-op on an already-gone blob) still runs.
 		mockClient := new(azureblob.MockBlobClient)
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(7), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(7), int64(defaultReadChunkSize)).
 			Return(nil, -1, blobNotFoundErr())
 		mockClient.EXPECT().DeleteBlob(mock.Anything, "c", "b.json").Return(nil)
 		r := &pollingReceiver{
@@ -2646,7 +2650,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		// must not be silently deleted; it is kept and quarantined so it is ignored
 		// while unchanged.
 		mockClient := new(azureblob.MockBlobClient)
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultReadChunkSize)).
 			Return([]byte(`[{"a":1},{"b":2}]`), -1, nil)
 		cp := NewPollingCheckpoint()
 		r := &pollingReceiver{
@@ -2669,7 +2673,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		// All records were consumed in earlier polls; only the "]}" footer remains at
 		// seal. That is a clean seal (nothing unparsed), so the blob is deleted normally.
 		mockClient := new(azureblob.MockBlobClient)
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(defaultReadChunkSize)).
 			Return([]byte(`]}`), -1, nil)
 		mockClient.EXPECT().DeleteBlob(mock.Anything, "c", "b.json").Return(nil)
 		cp := NewPollingCheckpoint()
@@ -2695,7 +2699,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		mockClient := new(azureblob.MockBlobClient)
 		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultFingerprintSize)).
 			Return([]byte(`{"records":[{"a":1}`), -1, nil) // head matches the stored fingerprint
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(defaultReadChunkSize)).
 			Return([]byte(`],"resourceId":"xyz","count":2}`), -1, nil)
 		mockClient.EXPECT().DeleteBlob(mock.Anything, "c", "b.json").Return(nil)
 		cp := NewPollingCheckpoint()
@@ -2723,7 +2727,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		mc := new(azureblob.MockBlobClient)
 		mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultFingerprintSize)).
 			Return([]byte(`{"new":"content"}`), -1, nil) // differs from the stored fingerprint -> reset
-		mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(0)).
+		mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultReadChunkSize)).
 			Return(nil, -1, transientErr) // re-read from 0 fails transiently
 		cp := NewPollingCheckpoint()
 		r := &pollingReceiver{
@@ -2749,7 +2753,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		// array-close-plus-trailer but corrupted content must be kept and quarantined, not
 		// sealed as clean and deleted under delete_on_read (which would drop trailing records).
 		mockClient := new(azureblob.MockBlobClient)
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(defaultReadChunkSize)).
 			Return([]byte(`,GARBAGE-NOT-JSON`), -1, nil)
 		cp := NewPollingCheckpoint()
 		r := &pollingReceiver{
@@ -2770,7 +2774,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 
 	t.Run("records-json: an offset-0 seal of a valid empty-records blob is clean, not quarantined", func(t *testing.T) {
 		mockClient := new(azureblob.MockBlobClient)
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultReadChunkSize)).
 			Return([]byte(`{"records":[]}`), -1, nil)
 		mockClient.EXPECT().DeleteBlob(mock.Anything, "c", "b.json").Return(nil)
 		cp := NewPollingCheckpoint()
@@ -2791,7 +2795,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 
 	t.Run("records-json: a consumer error during seal flush re-tracks and skips delete", func(t *testing.T) {
 		mockClient := new(azureblob.MockBlobClient)
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(defaultReadChunkSize)).
 			Return([]byte(`,{"c":3}]}`), -1, nil) // a real record: consumeDelta will call Consume, which errors
 		cp := NewPollingCheckpoint()
 		r := &pollingReceiver{
@@ -2814,7 +2818,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		// The line-format seal path emits the tail via consume; a downstream error
 		// must re-track (transient) and skip the delete, not drop the tail.
 		mockClient := new(azureblob.MockBlobClient)
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(7), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(7), int64(defaultReadChunkSize)).
 			Return([]byte(`{"k":1}`+"\n"), -1, nil) // valid NDJSON so the erroring consumer is invoked
 		cp := NewPollingCheckpoint()
 		r := &pollingReceiver{
@@ -2843,7 +2847,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		newContent := []byte("{\"new\":1}\n{\"new\":2}\n")
 		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultFingerprintSize)).
 			Return(newContent, -1, nil) // head of the replacement, won't match the stored fingerprint
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultReadChunkSize)).
 			Return(newContent, -1, nil) // re-read from 0 after the mismatch
 		mockClient.EXPECT().DeleteBlob(mock.Anything, "c", "b.json").Return(nil)
 		r := &pollingReceiver{
@@ -2969,7 +2973,7 @@ func TestPollingReceiver_processBlobIncremental_NonObjectRecordDoesNotWedge(t *t
 	cp := NewPollingCheckpoint()
 	content := []byte(`{"records":[123,{"a":1}]}`)
 	mc := new(azureblob.MockBlobClient)
-	mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(0)).Return(content, -1, nil)
+	mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultReadChunkSize)).Return(content, -1, nil)
 	r := &pollingReceiver{
 		logger:      zap.NewNop(),
 		cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, EnableIncrementalRead: true},
@@ -3055,7 +3059,7 @@ func TestPollingReceiver_processBlobIncremental_RangeNotSatisfiableTolerated(t *
 		mockClient := new(azureblob.MockBlobClient)
 		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultFingerprintSize)).
 			Return(content, -1, nil) // fingerprint read: the blob is not gone
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(len(content)), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(len(content)), int64(defaultReadChunkSize)).
 			Return(nil, -1, invalidRangeErr()) // delta read at EOF
 
 		sink := new(consumertest.LogsSink)
@@ -3087,7 +3091,7 @@ func TestPollingReceiver_processBlobIncremental_RangeNotSatisfiableTolerated(t *
 		mockClient := new(azureblob.MockBlobClient)
 		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultFingerprintSize)).
 			Return(nil, -1, invalidRangeErr())
-		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(0)).
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultReadChunkSize)).
 			Return(newContent, -1, nil) // delta read after the reset
 
 		sink := new(consumertest.LogsSink)
@@ -3139,7 +3143,7 @@ func TestPollingReceiver_processBlobIncremental_UppercaseJSONExtensionAccepted(t
 	// an uppercase .JSON blob is read, not quarantined as an unsupported type.
 	content := []byte(`{"records":[{"a":1}]}`)
 	mc := new(azureblob.MockBlobClient)
-	mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "flow/PT1H.JSON", int64(0), int64(0)).Return(content, -1, nil)
+	mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "flow/PT1H.JSON", int64(0), int64(defaultReadChunkSize)).Return(content, -1, nil)
 	cp := NewPollingCheckpoint()
 	sink := new(consumertest.LogsSink)
 	r := &pollingReceiver{
@@ -3201,7 +3205,7 @@ func TestPollingReceiver_processBlobGoRoutine_ProcessedCount(t *testing.T) {
 	t.Run("a blob that emits a record is counted", func(t *testing.T) {
 		content := `{"records":[{"a":1}]}`
 		mc := new(azureblob.MockBlobClient)
-		mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(0)).Return([]byte(content), -1, nil)
+		mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultReadChunkSize)).Return([]byte(content), -1, nil)
 		r := base(mc)
 		var count atomic.Int64
 		bt := time.Unix(100, 0)
@@ -3282,15 +3286,15 @@ func TestPollingReceiver_processBlobIncremental_StaleHeadNoDuplicate(t *testing.
 	var mu sync.Mutex
 	preAppend := []byte(`{"records":[{"a":1}]}`)          // 21 bytes, footer at [19:21]
 	postAppend := []byte(`{"records":[{"a":1},{"b":2}]}`) // 29 bytes
-	// head/identity reads (count>0) and delta reads (count==0) can see different snapshots
-	// within one poll, modeling a mid-poll append.
+	// head/identity reads (offset 0, count fpSize) and delta reads can see different
+	// snapshots within one poll, modeling a mid-poll append.
 	head, delta := preAppend, preAppend
 	mc := new(azureblob.MockBlobClient)
 	mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", mock.Anything, mock.Anything).
 		RunAndReturn(func(_ context.Context, _, _ string, offset, count int64) ([]byte, int64, error) {
 			mu.Lock()
 			defer mu.Unlock()
-			if count > 0 {
+			if offset == 0 && count == defaultFingerprintSize {
 				return rangeOf(head, offset, count)
 			}
 			return rangeOf(delta, offset, count)
@@ -3349,7 +3353,7 @@ func TestPollingReceiver_processBlobIncremental_NoRecordDeltaNotCounted(t *testi
 
 	t.Run("records-json footer-only delta", func(t *testing.T) {
 		r, mc := newR(BlobFormatRecordsJSON, blobconsume.NewRecordsJSONLogsConsumer(new(consumertest.LogsSink), zap.NewNop()))
-		mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(0)).Return([]byte(`]}`), -1, nil)
+		mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(defaultReadChunkSize)).Return([]byte(`]}`), -1, nil)
 		processed, err := r.processBlobIncremental(context.Background(), &azureblob.BlobInfo{Name: "b.json", Size: 21, LastModified: lm.Add(time.Minute)})
 		require.NoError(t, err)
 		require.False(t, processed, "advancing past the footer emits no record")
@@ -3357,7 +3361,7 @@ func TestPollingReceiver_processBlobIncremental_NoRecordDeltaNotCounted(t *testi
 
 	t.Run("whitespace-only line delta", func(t *testing.T) {
 		r, mc := newR(BlobFormatJSON, blobconsume.NewNDJSONLogsConsumer(new(consumertest.LogsSink), zap.NewNop()))
-		mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(0)).Return([]byte("   \n"), -1, nil)
+		mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(defaultReadChunkSize)).Return([]byte("   \n"), -1, nil)
 		processed, err := r.processBlobIncremental(context.Background(), &azureblob.BlobInfo{Name: "b.json", Size: 23, LastModified: lm.Add(time.Minute)})
 		require.NoError(t, err)
 		require.False(t, processed, "a whitespace-only line emits no record")
@@ -3402,7 +3406,7 @@ func TestPollingReceiver_processBlobIncremental_DetectsReplacementAfterSealReset
 	thirdGen := []byte(`{"records":[{"gen":3}]}`) // committed prefix {"records":[{"gen":3} is 21 bytes
 	mc := new(azureblob.MockBlobClient)
 	mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultFingerprintSize)).Return(thirdGen, -1, nil) // identity read
-	mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(0)).Return(thirdGen, -1, nil)                      // re-read from 0 after reset
+	mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultReadChunkSize)).Return(thirdGen, -1, nil)   // re-read from 0 after reset
 	r := &pollingReceiver{
 		logger:      zap.NewNop(),
 		cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, EnableIncrementalRead: true},
@@ -3454,8 +3458,8 @@ func TestPollingReceiver_processBlobIncremental_FingerprintGrowOffsetPastHead(t 
 	fp64 := bytes.Repeat([]byte("a"), 64)
 	head := append(append([]byte{}, fp64...), bytes.Repeat([]byte("b"), fpSize-64)...) // 512 bytes; first 64 == stored fp
 	mc := new(azureblob.MockBlobClient)
-	mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(fpSize)).Return(head, -1, nil)           // identity read
-	mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(600), int64(0)).Return(nil, -1, invalidRangeErr()) // no new bytes past the offset
+	mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(fpSize)).Return(head, -1, nil)                              // identity read
+	mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(600), int64(defaultReadChunkSize)).Return(nil, -1, invalidRangeErr()) // no new bytes past the offset
 	cp := NewPollingCheckpoint()
 	cp.UpdateProgress("b.json", BlobProgress{Offset: 600, Fingerprint: fp64, LastModified: time.Unix(100, 0)})
 	r := &pollingReceiver{
@@ -3485,7 +3489,7 @@ func TestPollingReceiver_processBlobIncremental_FingerprintGrowsOnStaleHead(t *t
 	// Head read at offset 0 sees only the 19 bytes committed so far (no growth observed yet).
 	mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultFingerprintSize)).Return(storedFP, -1, nil)
 	// The later delta read sees the append that landed between the two reads.
-	mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(0)).Return([]byte(`,{"b":2}]}`), -1, nil)
+	mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(defaultReadChunkSize)).Return([]byte(`,{"b":2}]}`), -1, nil)
 	cp := NewPollingCheckpoint()
 	cp.UpdateProgress("b.json", BlobProgress{Offset: 19, Fingerprint: storedFP, LastModified: time.Unix(100, 0)})
 	r := &pollingReceiver{
@@ -3678,7 +3682,7 @@ func TestPollingReceiver_processBlobIncremental_PermanentReadErrorQuarantines(t 
 
 	t.Run("permanent error on the delta read quarantines", func(t *testing.T) {
 		r, mc := newR(NewPollingCheckpoint())
-		mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(0)).Return(nil, -1, permErr)
+		mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultReadChunkSize)).Return(nil, -1, permErr)
 		processed, err := r.processBlobIncremental(context.Background(), &azureblob.BlobInfo{Name: "b.json", Size: 10, LastModified: lm})
 		require.NoError(t, err, "a permanent read error is absorbed, not surfaced")
 		require.False(t, processed)
@@ -3704,7 +3708,7 @@ func TestPollingReceiver_processBlobIncremental_PermanentReadErrorQuarantines(t 
 
 	t.Run("transient error on the delta read is surfaced, not quarantined", func(t *testing.T) {
 		r, mc := newR(NewPollingCheckpoint())
-		mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(0)).Return(nil, -1, transientErr)
+		mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultReadChunkSize)).Return(nil, -1, transientErr)
 		processed, err := r.processBlobIncremental(context.Background(), &azureblob.BlobInfo{Name: "b.json", Size: 10, LastModified: lm})
 		require.Error(t, err, "a transient error is retried on a later poll")
 		require.False(t, processed)
@@ -3732,7 +3736,7 @@ func TestPollingReceiver_processBlobIncremental_BlobNotFoundTolerated(t *testing
 
 	t.Run("not found on the delta read is tolerated", func(t *testing.T) {
 		mc := new(azureblob.MockBlobClient)
-		mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(0)).
+		mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultReadChunkSize)).
 			Return(nil, -1, blobNotFoundErr())
 		r := &pollingReceiver{
 			logger: zap.NewNop(), cfg: &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, EnableIncrementalRead: true},
@@ -3851,7 +3855,7 @@ func TestPollingReceiver_processBlobIncremental_ConfiguredFingerprintSize(t *tes
 	mc := new(azureblob.MockBlobClient)
 	mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(64)).
 		Return([]byte(`{"records":[{"a":1}`), -1, nil) // head for the identity check
-	mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(0)).
+	mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(defaultReadChunkSize)).
 		Return([]byte(`,{"b":2}]}`), -1, nil) // delta past the stored offset
 	cp := NewPollingCheckpoint()
 	cp.UpdateProgress("b.json", BlobProgress{Offset: 19, Fingerprint: blobconsume.Fingerprint([]byte(`{"records":[{"a":1}`), 64), LastModified: time.Unix(100, 0)})
@@ -3873,7 +3877,7 @@ func TestPollingReceiver_processBlobIncremental_AssumeAppendOnly(t *testing.T) {
 	// skipped; only the delta read at the stored offset happens. An unexpected identity read
 	// would panic the mock.
 	mc := new(azureblob.MockBlobClient)
-	mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(0)).
+	mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(19), int64(defaultReadChunkSize)).
 		Return([]byte(`,{"b":2}]}`), -1, nil)
 	cp := NewPollingCheckpoint()
 	cp.UpdateProgress("b.json", BlobProgress{Offset: 19, Fingerprint: []byte(`{"records":[{"a":1}`), LastModified: time.Unix(100, 0)})
@@ -4213,7 +4217,7 @@ func TestPollingReceiver_finalizePoll_skewToleranceRetainsBlob(t *testing.T) {
 	t.Run("beyond tolerance: aged out and sealed", func(t *testing.T) {
 		r, mc := newR()
 		// The seal tail read finds nothing past the offset (416), so it is a clean seal.
-		mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(10), int64(0)).
+		mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(10), int64(defaultReadChunkSize)).
 			Return(nil, -1, invalidRangeErr())
 		r.checkpoint.UpdateProgress("b.json", BlobProgress{Offset: 10, LastModified: now.Add(-10 * time.Minute)})
 		r.finalizePoll(context.Background(), now, now)

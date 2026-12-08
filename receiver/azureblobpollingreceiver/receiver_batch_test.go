@@ -221,9 +221,9 @@ func TestPollingReceiver_processBlobIncremental_PartialSendFromResumedOffset(t *
 	require.Equal(t, keysThen("b"), next.delivered())
 }
 
-func TestPollingReceiver_processBlobIncremental_NothingSentKeepsOldBehavior(t *testing.T) {
-	// A failure on the first batch delivers nothing: a resumed blob's entry is left untouched
-	// (the old LastModified re-fires the gate) and no offset is invented.
+func TestPollingReceiver_processBlobIncremental_NothingSentKeepsResumePoint(t *testing.T) {
+	// A failure on the first batch delivers nothing: a resumed blob keeps its offset and
+	// fingerprint (no offset is invented) and takes the listing's mtime with a retry marker.
 	lm := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
 	content := []byte(`{"records":[{"k":"a"},{"k":"b"}`)
 	start := int64(len(`{"records":[{"k":"a"}`))
@@ -246,6 +246,8 @@ func TestPollingReceiver_processBlobIncremental_NothingSentKeepsOldBehavior(t *t
 	_, err := r.processBlobIncremental(context.Background(), &azureblob.BlobInfo{Name: "b.json", Size: int64(len(content)), LastModified: lm.Add(time.Minute)})
 	require.ErrorIs(t, err, blobconsume.ErrDownstream)
 	prog, _ := cp.ProgressFor("b.json")
+	require.NotEmpty(t, prog.LastReadError)
+	stored.LastModified, stored.LastReadError = lm.Add(time.Minute), prog.LastReadError
 	require.Equal(t, stored, prog)
 }
 
@@ -269,7 +271,7 @@ func TestPollingReceiver_flushSealedBlob_PartialSendAdvancesToSentBoundary(t *te
 				tail = strings.TrimSuffix(rendered, "\n")
 			}
 			mc := new(azureblob.MockBlobClient)
-			mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(10), int64(0)).Return([]byte(tail), -1, nil)
+			mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(10), int64(defaultReadChunkSize)).Return([]byte(tail), -1, nil)
 			next := &flakyLogs{failOn: map[int]bool{2: true}}
 			r := &pollingReceiver{
 				logger: zap.NewNop(),
@@ -364,7 +366,7 @@ func TestPollingReceiver_finalizeAgedBlobs_ClearsPartialSendMarker(t *testing.T)
 	for name, failOn := range map[string]map[int]bool{"sealed": nil, "re-tracked": {2: true}} {
 		t.Run(name, func(t *testing.T) {
 			mc := new(azureblob.MockBlobClient)
-			mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(10), int64(0)).
+			mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(10), int64(defaultReadChunkSize)).
 				Return([]byte(tail), -1, nil)
 			cp := NewPollingCheckpoint()
 			r := &pollingReceiver{

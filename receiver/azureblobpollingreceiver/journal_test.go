@@ -1918,7 +1918,6 @@ func TestPollingReceiver_finalizeAgedBlobs_ReleasesDroppedEntries(t *testing.T) 
 	r.checkpoint = NewPollingCheckpoint()
 	aged := map[string]BlobProgress{
 		"gone.json.gz": {Offset: 5, LastModified: journalTestNow},
-		"unread.json":  {LastReadError: "boom", LastModified: journalTestNow},
 	}
 	r.finalizing = maps.Clone(aged)
 	r.finalizeAgedBlobs(context.Background(), aged)
@@ -1993,16 +1992,19 @@ func TestPollingReceiver_Journal_PurgeProbesOnlyPastSeq(t *testing.T) {
 	require.Equal(t, []string{}, store.keys())
 }
 
-func TestPollingReceiver_Journal_FlushSkipsRemovedNames(t *testing.T) {
-	// A queued name whose entry is gone has nothing to write, so a flush of only such names sends no batch.
+func TestPollingReceiver_Journal_FlushTombstonesRemovedNames(t *testing.T) {
+	// A queued name whose entry is gone is written as a tombstone, so replay drops an older entry for it.
 	store := newBatchStore()
 	r := newJournalTestReceiver(store, new(azureblob.MockBlobClient), nil)
 	r.checkpoint = NewPollingCheckpoint()
 	r.journal = r.openJournal(context.Background(), r.checkpoint, true)
 	r.journal.enqueue("gone.json")
 	r.journal.flush()
-	require.Empty(t, store.batches)
-	require.Zero(t, r.journal.seq)
+	require.Len(t, store.batches, 1)
+	require.Equal(t, uint64(1), r.journal.seq)
+	var e journalEntry
+	require.NoError(t, e.Unmarshal(store.data[journalKey(r.checkpointKey(), r.journal.epoch, 0)]))
+	require.Equal(t, journalEntry{Name: "gone.json", Removed: true}, e)
 }
 
 func TestPollingReceiver_Journal_PlainSavePurgeIsResaved(t *testing.T) {
