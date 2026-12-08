@@ -366,3 +366,16 @@ func TestPollingCheckpoint(t *testing.T) {
 		require.True(t, cp.ShouldParse(now, "blob1"))
 	})
 }
+
+func TestPollingCheckpoint_RemoveProgress(t *testing.T) {
+	cp := NewPollingCheckpoint()
+	cp.UpdateProgress("a", BlobProgress{Offset: 1})
+	cp.UpdateProgress("b", BlobProgress{Offset: 2})
+	cp.RemoveProgress("a")
+	cp.RemoveProgress("missing")
+	_, ok := cp.ProgressFor("a")
+	require.False(t, ok)
+	prog, ok := cp.ProgressFor("b")
+	require.True(t, ok)
+	require.Equal(t, int64(2), prog.Offset)
+}

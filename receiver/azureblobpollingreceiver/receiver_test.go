@@ -4282,3 +4282,38 @@ func TestPollingReceiver_trimMatchedRoot(t *testing.T) {
 		require.Equal(t, "2024/03/15/file.json", got)
 	})
 }
+
+func TestPollingReceiver_shouldProcessBlob_ReadsWatermarkUnderLock(t *testing.T) {
+	// The skip log reads LastTs under the mutex, like every other checkpoint read; run with -race.
+	ts := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	for name, cfg := range map[string]*Config{
+		"last modified": {UseLastModified: true},
+		"default path":  {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := &pollingReceiver{logger: zap.NewNop(), cfg: cfg, checkpoint: NewPollingCheckpoint(), mut: &sync.Mutex{}}
+			blob := &azureblob.BlobInfo{Name: "year=2026/month=12/day=01/hour=12/a.json", LastModified: ts}
+			r.checkpoint.UpdateCheckpoint(ts, blob.Name)
+			stop, done := make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(done)
+				for next := ts; ; next = next.Add(time.Nanosecond) { // a later ts rewrites LastTs; the blob stays older
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					r.mut.Lock()
+					r.checkpoint.UpdateCheckpoint(next, blob.Name)
+					r.mut.Unlock()
+				}
+			}()
+			for i := 0; i < 1000; i++ {
+				_, ok, _ := r.shouldProcessBlob(blob, ts.Add(-time.Hour), ts.Add(time.Hour))
+				require.False(t, ok)
+			}
+			close(stop)
+			<-done
+		})
+	}
+}
