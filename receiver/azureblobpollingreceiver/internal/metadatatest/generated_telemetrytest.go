@@ -40,7 +40,7 @@ func AssertEqualAzureblobpollingRecordsConsumed(t *testing.T, tt *componenttest.
 func AssertEqualAzureblobpollingRecordsEmitted(t *testing.T, tt *componenttest.Telemetry, dps []metricdata.DataPoint[int64], opts ...metricdatatest.Option) {
 	want := metricdata.Metrics{
 		Name:        "otelcol_azureblobpolling.records.emitted",
-		Description: "Number of records successfully forwarded to the next consumer. The gap below records.consumed is malformed records dropped during json/NDJSON line framing (records-json quarantines a bad blob instead). On metrics and traces pipelines the count is data points and spans respectively. [Alpha]",
+		Description: "Number of records successfully forwarded to the next consumer. The gap below records.consumed is malformed records skipped while parsing (an unparseable json/NDJSON line, or a records-json element that cannot be decoded). On metrics and traces pipelines the count is data points and spans respectively. [Alpha]",
 		Unit:        "{record}",
 		Data: metricdata.Sum[int64]{
 			Temporality: metricdata.CumulativeTemporality,

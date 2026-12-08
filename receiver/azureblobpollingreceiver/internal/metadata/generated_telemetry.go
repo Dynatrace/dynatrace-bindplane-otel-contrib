@@ -67,7 +67,7 @@ func NewTelemetryBuilder(settings component.TelemetrySettings, options ...Teleme
 	errs = errors.Join(errs, err)
 	builder.AzureblobpollingRecordsEmitted, err = builder.meter.Int64Counter(
 		"otelcol_azureblobpolling.records.emitted",
-		metric.WithDescription("Number of records successfully forwarded to the next consumer. The gap below records.consumed is malformed records dropped during json/NDJSON line framing (records-json quarantines a bad blob instead). On metrics and traces pipelines the count is data points and spans respectively. [Alpha]"),
+		metric.WithDescription("Number of records successfully forwarded to the next consumer. The gap below records.consumed is malformed records skipped while parsing (an unparseable json/NDJSON line, or a records-json element that cannot be decoded). On metrics and traces pipelines the count is data points and spans respectively. [Alpha]"),
 		metric.WithUnit("{record}"),
 	)
 	errs = errors.Join(errs, err)

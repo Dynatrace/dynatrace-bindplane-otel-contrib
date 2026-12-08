@@ -38,7 +38,8 @@ func isTerminalJSONErr(err error) bool {
 // consumed is how far the caller advances its offset. It stops just after the last complete record
 // and never includes the closing "]}" footer (Azure recommits that block as it appends, so consuming
 // it would strand the offset); the blob is retired by seal/age-out, not by offset reaching size.
-// reframed is nil and consumed 0 when no complete record is present yet.
+// reframed is nil and consumed 0 when no complete record is present yet. reframed embeds the
+// delta's record bytes verbatim, so ReframedToDeltaOffset can map an offset in it back to delta.
 func SplitRecordsJSONDelta(delta []byte, atStart bool) (reframed []byte, consumed int) {
 	var body []byte
 	var bodyStart int
@@ -61,7 +62,6 @@ func SplitRecordsJSONDelta(delta []byte, atStart bool) (reframed []byte, consume
 	dec := json.NewDecoder(bytes.NewReader(append([]byte{'['}, body...)))
 	_, _ = dec.Token() // the injected "["
 
-	var elems []json.RawMessage
 	lastEnd := 0 // byte position in body just after the last complete element
 	for dec.More() {
 		var raw json.RawMessage
@@ -73,11 +73,10 @@ func SplitRecordsJSONDelta(delta []byte, atStart bool) (reframed []byte, consume
 		if !isJSONObject(raw) {
 			break
 		}
-		elems = append(elems, raw)
 		lastEnd = int(dec.InputOffset()) - 1 // subtract the injected "["
 	}
 
-	if len(elems) == 0 {
+	if lastEnd == 0 {
 		return nil, 0
 	}
 
@@ -85,17 +84,19 @@ func SplitRecordsJSONDelta(delta []byte, atStart bool) (reframed []byte, consume
 	// footer (see the doc comment for why).
 	consumed = bodyStart + lastEnd
 
-	reframed = make([]byte, 0, len(`{"records":[]}`)+lastEnd)
-	reframed = append(reframed, `{"records":[`...)
-	for i, e := range elems {
-		if i > 0 {
-			reframed = append(reframed, ',')
-		}
-		reframed = append(reframed, e...)
-	}
-	reframed = append(reframed, ']', '}')
+	// body[:lastEnd] is a valid comma-separated element list, kept verbatim (see the doc comment).
+	reframed = make([]byte, 0, len(recordsHeader)+lastEnd+len(recordsFooter))
+	reframed = append(reframed, recordsHeader...)
+	reframed = append(reframed, body[:lastEnd]...)
+	reframed = append(reframed, recordsFooter...)
 	return reframed, consumed
 }
+
+// recordsHeader and recordsFooter wrap a reframed records-json delta.
+const (
+	recordsHeader = `{"records":[`
+	recordsFooter = `]}`
+)
 
 // IsUnparseableRecordsJSONEnvelope reports whether delta, read from blob byte 0, can never frame a
 // {"records":[...]} document however many bytes are appended: its top level is not an object,
