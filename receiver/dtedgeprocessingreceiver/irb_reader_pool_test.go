@@ -19,7 +19,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/Dynatrace/dt-protocols-go/birb"
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/dt-protocols/birb"
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
 )

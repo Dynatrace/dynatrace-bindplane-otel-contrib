@@ -15,8 +15,8 @@
 package dtedgeprocessingreceiver
 
 import (
-	"github.com/Dynatrace/dt-protocols-go/birb"
-	"github.com/Dynatrace/dt-protocols-go/nobex"
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/dt-protocols/birb"
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/dt-protocols/nobex"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.uber.org/zap"

@@ -7,7 +7,6 @@ module github.com/dynatrace/dynatrace-bindplane-otel-contrib/receiver/dtedgeproc
 go 1.26.11
 
 require (
-	github.com/Dynatrace/dt-protocols-go v1.7.0
 	github.com/google/uuid v1.6.0
 	github.com/klauspost/compress v1.20.4
 	github.com/stretchr/testify v1.12.1
@@ -32,6 +31,7 @@ require (
 require (
 	github.com/Microsoft/go-winio v0.6.4 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
+	github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/dt-protocols v1.5.0
 	github.com/felixge/httpsnoop v1.1.0 // indirect
 	github.com/foxboron/go-tpm-keyfiles v0.0.0-20260902202739-8c9c2d1005f4 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
@@ -84,5 +84,4 @@ require (
 	google.golang.org/protobuf v1.36.12 // indirect
 )
 
-// If you need to develop against a local branch of dt-protocols-go you can enable the replacement below
-// replace github.com/Dynatrace/dt-protocols-go => ../../../dt-protocols-go
+replace github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/dt-protocols => ../../pkg/dt-protocols

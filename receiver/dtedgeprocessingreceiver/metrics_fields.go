@@ -18,7 +18,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/Dynatrace/dt-protocols-go/nobex"
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/dt-protocols/nobex"
 )
 
 // Metric record specific keys, read from a METRICS.generic record's payload
