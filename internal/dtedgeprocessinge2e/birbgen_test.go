@@ -22,7 +22,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Dynatrace/dt-protocols-go/birb"
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/dt-protocols/birb"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/consumer/consumertest"

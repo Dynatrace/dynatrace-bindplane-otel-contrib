@@ -7,7 +7,6 @@ replace github.com/dynatrace/dynatrace-bindplane-otel-contrib/receiver/dtedgepro
 replace github.com/dynatrace/dynatrace-bindplane-otel-contrib/exporter/dtedgeprocessingexporter => ../../exporter/dtedgeprocessingexporter
 
 require (
-	github.com/Dynatrace/dt-protocols-go v1.7.0
 	github.com/dynatrace/dynatrace-bindplane-otel-contrib/exporter/dtedgeprocessingexporter v0.164.1
 	github.com/dynatrace/dynatrace-bindplane-otel-contrib/receiver/dtedgeprocessingreceiver v0.164.1
 	github.com/stretchr/testify v1.12.1
@@ -26,6 +25,7 @@ require (
 	github.com/Microsoft/go-winio v0.6.4 // indirect
 	github.com/cenkalti/backoff/v7 v7.0.3 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
+	github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/dt-protocols v1.5.0
 	github.com/felixge/httpsnoop v1.1.0 // indirect
 	github.com/foxboron/go-tpm-keyfiles v0.0.0-20260902202739-8c9c2d1005f4 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
@@ -98,3 +98,5 @@ require (
 	google.golang.org/grpc v1.85.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )
+
+replace github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/dt-protocols => ../../pkg/dt-protocols

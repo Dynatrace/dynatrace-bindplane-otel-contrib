@@ -24,9 +24,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Dynatrace/dt-protocols-go/birb"
-	"github.com/Dynatrace/dt-protocols-go/nobex"
-	"github.com/Dynatrace/dt-protocols-go/tenant"
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/dt-protocols/birb"
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/dt-protocols/nobex"
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/dt-protocols/tenant"
 )
 
 // SignalType selects the ingest domain and record shape of a generated bulk.

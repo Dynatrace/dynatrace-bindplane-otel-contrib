@@ -25,8 +25,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/Dynatrace/dt-protocols-go/birb"
-	"github.com/Dynatrace/dt-protocols-go/tenant"
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/dt-protocols/birb"
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/dt-protocols/tenant"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/internal/dtedgeprocessinge2e/gen"
