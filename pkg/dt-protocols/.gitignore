@@ -1,0 +1,5 @@
+# Local fuzz corpora and profiling output from `go test -fuzz` / `-cpuprofile`
+**/testdata/fuzz/
+*.test
+*.out
+*.prof
