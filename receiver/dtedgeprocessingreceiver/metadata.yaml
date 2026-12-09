@@ -9,7 +9,7 @@ scope_name: github.com/dynatrace/dynatrace-bindplane-otel-contrib/receiver/dtedg
 
 status:
   codeowners:
-    active: [ dynatrace/team-dynatrace-bindplane-maintainers ]
+    active: [ dynatrace/team-dtedgecomponents-contributors, dynatrace/team-dynatrace-bindplane-maintainers ]
   class: receiver
   stability:
     alpha: [ logs, metrics ]
