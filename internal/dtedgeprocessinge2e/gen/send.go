@@ -21,7 +21,7 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/Dynatrace/dt-protocols-go/birb"
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/dt-protocols/birb"
 )
 
 // ContentType is the media type of a BIRB request body.
