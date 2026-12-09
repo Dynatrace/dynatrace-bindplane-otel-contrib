@@ -4,7 +4,7 @@ scope_name: github.com/dynatrace/dynatrace-bindplane-otel-contrib/exporter/dtedg
 
 status:
   codeowners:
-    active: [ dynatrace/team-dynatrace-bindplane-maintainers ]
+    active: [ dynatrace/team-dtedgecomponents-contributors, dynatrace/team-dynatrace-bindplane-maintainers ]
   class: exporter
   stability:
     alpha: [traces, metrics, logs]
