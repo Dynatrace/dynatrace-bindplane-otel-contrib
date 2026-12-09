@@ -25,6 +25,7 @@ import (
 
 	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/processor/lookupprocessor/lookupsource"
 	"github.com/go-viper/mapstructure/v2"
+	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/config/configtls"
 )
 
@@ -59,7 +60,15 @@ type Config struct {
 	LookupTimeout time.Duration `mapstructure:"lookup_timeout"`
 
 	// Cache holds on-demand results, including misses for unknown hosts.
+	// On-demand mode only.
 	Cache lookupsource.CacheConfig `mapstructure:"cache"`
+
+	// Storage names a storage extension that keeps the last good bulk
+	// inventory, so a restarted collector enriches records before its first
+	// reload completes. Bulk mode only. It is a string, parsed as a
+	// component ID, because the lookup processor decodes source config
+	// without a text-unmarshaling hook.
+	Storage string `mapstructure:"storage"`
 }
 
 // Facts maps an inventory field path to the name its value is returned under.
@@ -113,7 +122,20 @@ func (cfg *Config) Validate() error {
 		if err := cfg.Cache.Validate(); err != nil {
 			return fmt.Errorf("%w: %w", errInvalidCache, err)
 		}
+		if cfg.Storage != "" {
+			return errStorageOnDemand
+		}
 	case modeBulk:
+		// Any change from the default cache is a setting that would do nothing.
+		if cfg.Cache != defaultCacheConfig() {
+			return errCacheInBulk
+		}
+		if cfg.Storage != "" {
+			var id component.ID
+			if err := id.UnmarshalText([]byte(cfg.Storage)); err != nil {
+				return fmt.Errorf("%w %q: %w", errInvalidStorage, cfg.Storage, err)
+			}
+		}
 	default:
 		return fmt.Errorf("%w, not %q", errInvalidMode, cfg.Mode)
 	}

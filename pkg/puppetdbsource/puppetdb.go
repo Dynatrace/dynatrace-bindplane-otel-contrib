@@ -48,6 +48,9 @@ var (
 	errNegative        = errors.New("puppetdb timeout, lookup_timeout, page_size, max_nodes, and reload_interval must not be negative")
 	errInvalidMode     = errors.New(`puppetdb mode must be "on_demand" or "bulk"`)
 	errInvalidCache    = errors.New("invalid puppetdb cache")
+	errCacheInBulk     = errors.New("puppetdb cache applies only to on_demand mode; bulk mode holds the whole inventory")
+	errStorageOnDemand = errors.New("puppetdb storage applies only to bulk mode; on_demand mode keeps no inventory")
+	errInvalidStorage  = errors.New("invalid puppetdb storage extension ID")
 	errNotLoaded       = errors.New("puppetdb inventory not loaded")
 	errTooManyNodes    = errors.New("puppetdb inventory exceeds max_nodes")
 	errPageTooLarge    = errors.New("puppetdb response page exceeds the size limit")
@@ -111,6 +114,10 @@ type puppetDB struct {
 	avail         *availability
 	group         singleflight.Group
 	ambiguous     sync.Map
+
+	// Bulk snapshot state, set by Start when storage is configured.
+	store       *sharedStore
+	snapshotKey string
 
 	// ctx is canceled by Shutdown, which stops the reload loop and any query
 	// in flight.
@@ -194,10 +201,18 @@ func newPuppetDB(cfg *Config, logger *zap.Logger) (*puppetDB, error) {
 // Start, in bulk mode, loads the inventory in the background and reloads it
 // on the interval. It returns without waiting for the first load, so an
 // unreachable server does not stop the collector; records pass through
-// un-enriched until a load works. On-demand mode has nothing to start.
-func (p *puppetDB) Start(context.Context, component.Host) error {
+// un-enriched until a load works. With storage set, the last good inventory
+// is restored first, so lookups are served from the start. On-demand mode has
+// nothing to start.
+func (p *puppetDB) Start(ctx context.Context, host component.Host) error {
 	if p.onDemand {
 		return nil
+	}
+	if p.cfg.Storage != "" {
+		if err := p.openStore(ctx, host); err != nil {
+			return err
+		}
+		p.restoreSnapshot(ctx)
 	}
 	p.wg.Add(1)
 	go p.reloadLoop(p.ctx)
@@ -223,11 +238,16 @@ func (p *puppetDB) reloadLoop(ctx context.Context) {
 
 // Shutdown cancels a load or query in flight, waits for the reload loop, and
 // releases idle connections.
-func (p *puppetDB) Shutdown(context.Context) error {
+func (p *puppetDB) Shutdown(ctx context.Context) error {
 	p.cancel()
 	p.wg.Wait()
 	p.client.CloseIdleConnections()
-	return nil
+	if p.store == nil {
+		return nil
+	}
+	store := p.store
+	p.store = nil
+	return store.release(ctx)
 }
 
 // Lookup returns the selected facts for a certname, or for a short hostname
@@ -286,13 +306,21 @@ func (p *puppetDB) load(ctx context.Context) error {
 		}
 	}
 
+	p.publish(byCertname)
+	p.logger.Debug("puppetdb inventory loaded", zap.Int("nodes", len(byCertname)))
+	if p.store != nil {
+		p.saveSnapshot(ctx, byCertname)
+	}
+	return nil
+}
+
+// publish makes an inventory the one lookups read.
+func (p *puppetDB) publish(byCertname map[string]map[string]any) {
 	idx := &index{byCertname: byCertname}
 	if p.cfg.MatchShortHostname {
 		idx.byShort = p.shortIndex(byCertname)
 	}
 	p.data.Store(idx)
-	p.logger.Debug("puppetdb inventory loaded", zap.Int("nodes", len(byCertname)))
-	return nil
 }
 
 // buildQuery builds the extract request: certname plus each selected path,

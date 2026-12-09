@@ -41,12 +41,16 @@ func createDefaultConfig() lookupsource.SourceConfig {
 	return &Config{
 		Mode:           modeOnDemand,
 		ReloadInterval: defaultReloadInterval,
-		Cache: lookupsource.CacheConfig{
-			Enabled:     true,
-			Size:        defaultCacheSize,
-			TTL:         defaultReloadInterval,
-			NegativeTTL: 5 * time.Minute,
-		},
+		Cache:          defaultCacheConfig(),
+	}
+}
+
+func defaultCacheConfig() lookupsource.CacheConfig {
+	return lookupsource.CacheConfig{
+		Enabled:     true,
+		Size:        defaultCacheSize,
+		TTL:         defaultReloadInterval,
+		NegativeTTL: 5 * time.Minute,
 	}
 }
 

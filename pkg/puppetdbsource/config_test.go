@@ -92,7 +92,7 @@ func TestDecodeEverySetting(t *testing.T) {
 		"page_size":            50,
 		"max_nodes":            500,
 		"reload_interval":      "5m",
-		"mode":                 "bulk",
+		"mode":                 "on_demand",
 		"lookup_timeout":       "2s",
 		"cache":                map[string]any{"size": 50, "negative_ttl": "1m"},
 	})
@@ -108,9 +108,26 @@ func TestDecodeEverySetting(t *testing.T) {
 	require.Equal(t, 50, cfg.PageSize)
 	require.Equal(t, 500, cfg.MaxNodes)
 	require.Equal(t, "5m0s", cfg.ReloadInterval.String())
-	require.Equal(t, "bulk", cfg.Mode)
+	require.Equal(t, "on_demand", cfg.Mode)
 	require.Equal(t, "2s", cfg.LookupTimeout.String())
 	require.Equal(t, lookupsource.CacheConfig{Enabled: true, Size: 50, TTL: 30 * time.Minute, NegativeTTL: time.Minute}, cfg.Cache,
 		"a partial cache block keeps the other defaults")
 	require.NoError(t, cfg.Validate())
+}
+
+func TestDecodeBulkStorage(t *testing.T) {
+	raw := map[string]any{
+		"mode":     "bulk",
+		"endpoint": "https://puppetdb:8081",
+		"facts":    []any{"facts.os.family"},
+		"storage":  "file_storage/puppetdb",
+	}
+	cfg, err := decodeLikeLookupProcessor(t, raw)
+	require.NoError(t, err)
+	require.Equal(t, "file_storage/puppetdb", cfg.Storage)
+	require.NoError(t, cfg.Validate())
+
+	viaConfmap := createDefaultConfig().(*Config)
+	require.NoError(t, confmap.NewFromStringMap(raw).Unmarshal(viaConfmap))
+	require.Equal(t, cfg, viaConfmap)
 }
