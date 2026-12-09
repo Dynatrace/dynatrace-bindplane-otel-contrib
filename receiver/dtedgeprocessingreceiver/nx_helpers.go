@@ -15,7 +15,7 @@
 package dtedgeprocessingreceiver
 
 import (
-	"github.com/Dynatrace/dt-protocols-go/nobex"
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/dt-protocols/nobex"
 )
 
 // getStringOrElse returns the string value of the named field, or defaultValue

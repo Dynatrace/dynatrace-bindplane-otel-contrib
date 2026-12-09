@@ -17,7 +17,7 @@ package dtedgeprocessingreceiver
 import (
 	"testing"
 
-	"github.com/Dynatrace/dt-protocols-go/nobex"
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/dt-protocols/nobex"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/plog"
 )
