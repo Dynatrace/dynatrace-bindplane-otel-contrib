@@ -7,8 +7,8 @@ replace github.com/dynatrace/dynatrace-bindplane-otel-contrib/receiver/dtedgepro
 replace github.com/dynatrace/dynatrace-bindplane-otel-contrib/exporter/dtedgeprocessingexporter => ../../exporter/dtedgeprocessingexporter
 
 require (
-	github.com/dynatrace/dynatrace-bindplane-otel-contrib/exporter/dtedgeprocessingexporter v0.164.1
-	github.com/dynatrace/dynatrace-bindplane-otel-contrib/receiver/dtedgeprocessingreceiver v0.164.1
+	github.com/dynatrace/dynatrace-bindplane-otel-contrib/exporter/dtedgeprocessingexporter v1.5.0
+	github.com/dynatrace/dynatrace-bindplane-otel-contrib/receiver/dtedgeprocessingreceiver v1.5.0
 	github.com/stretchr/testify v1.12.1
 	go.opentelemetry.io/collector/component/componenttest v0.166.0
 	go.opentelemetry.io/collector/config/configoptional v1.72.0
