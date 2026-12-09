@@ -28,11 +28,12 @@
 // collector pipeline ordinary [plog.Logs] or [pmetric.Metrics], depending on
 // the batch's ingest domain type.
 //
-// The wire-format decoders live in a separate repository
-// (github.com/Dynatrace/dt-protocols-go, packages birb and nobex) that has
-// no dependency on the collector or pdata. This module owns the other half
-// of the boundary: the mapping from decoded NobeX values onto pdata. Keeping
-// pdata out of the protocol library is the reason the two live apart.
+// The wire-format decoders live in a separate module
+// (github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/dt-protocols,
+// packages birb and nobex) that has no dependency on the collector or pdata.
+// This module owns the other half of the boundary: the mapping from decoded
+// NobeX values onto pdata. Keeping pdata out of the protocol library is the
+// reason the two live apart.
 //
 // # Component identity
 //
@@ -40,9 +41,9 @@
 //	Go package:       dtedgeprocessingreceiver
 //	Module:           github.com/dynatrace/dynatrace-bindplane-otel-contrib/receiver/dtedgeprocessingreceiver
 //
-// The exporter counterpart (out of scope here) will use the same type string
-// under exporters:; the collector keys components by (kind, type) so there is
-// no collision.
+// The exporter counterpart (exporter/dtedgeprocessingexporter) uses the same
+// type string under exporters:; the collector keys components by (kind, type)
+// so there is no collision.
 //
 // # Configuration
 //
