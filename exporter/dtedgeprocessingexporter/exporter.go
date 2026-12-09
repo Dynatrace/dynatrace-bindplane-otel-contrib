@@ -25,10 +25,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Dynatrace/dt-protocols-go/birb"
-	"github.com/Dynatrace/dt-protocols-go/nobex"
-	"github.com/Dynatrace/dt-protocols-go/tenant"
 	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/exporter/dtedgeprocessingexporter/internal/metadata"
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/dt-protocols/birb"
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/dt-protocols/nobex"
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/dt-protocols/tenant"
 	"github.com/klauspost/compress/zstd"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/config/configopaque"

@@ -14,7 +14,7 @@
 
 package dtedgeprocessingexporter
 
-import "github.com/Dynatrace/dt-protocols-go/birb"
+import "github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/dt-protocols/birb"
 
 // HTTP header names and content type used when POSTing BIRB payloads to a
 // Dynatrace tenant's bulk ingest endpoint.
