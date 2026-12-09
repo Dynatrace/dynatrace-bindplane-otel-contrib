@@ -19,6 +19,7 @@ package puppetdbsource
 
 import (
 	"context"
+	"time"
 
 	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/processor/lookupprocessor/lookupsource"
 )
@@ -30,8 +31,23 @@ func NewFactory() lookupsource.SourceFactory {
 	return lookupsource.NewSourceFactory(sourceType, createDefaultConfig, createSource)
 }
 
+// createDefaultConfig picks on_demand mode, so a collector holds only the
+// hosts it sees. The cache keeps a host's facts for the Puppet agent's 30m
+// run interval, the same staleness a bulk reload has, and remembers an
+// unknown host for 5m, so a host that is not in PuppetDB costs one query per
+// 5m and a newly provisioned one is enriched within 5m of its first agent
+// run. 10k entries is about 5MB at the measured 500 bytes per node.
 func createDefaultConfig() lookupsource.SourceConfig {
-	return &Config{ReloadInterval: defaultReloadInterval}
+	return &Config{
+		Mode:           modeOnDemand,
+		ReloadInterval: defaultReloadInterval,
+		Cache: lookupsource.CacheConfig{
+			Enabled:     true,
+			Size:        defaultCacheSize,
+			TTL:         defaultReloadInterval,
+			NegativeTTL: 5 * time.Minute,
+		},
+	}
 }
 
 func createSource(_ context.Context, settings lookupsource.CreateSettings, cfg lookupsource.SourceConfig) (lookupsource.Source, error) {

@@ -14,5 +14,14 @@
 
 package puppetdbsource
 
+import "net/url"
+
 // Exported for the external processor test.
+const (
+	ModeOnDemand = modeOnDemand
+	ModeBulk     = modeBulk
+)
+
 var NewPuppetDBServer = newPuppetDBServer
+
+func Recorded(s *puppetDBServer) []url.Values { return s.recorded() }

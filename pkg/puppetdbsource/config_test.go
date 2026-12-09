@@ -16,10 +16,13 @@ package puppetdbsource
 
 import (
 	"testing"
+	"time"
 
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/confmap"
+
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/processor/lookupprocessor/lookupsource"
 )
 
 // decodeLikeLookupProcessor decodes a raw source block the way the lookup
@@ -89,6 +92,9 @@ func TestDecodeEverySetting(t *testing.T) {
 		"page_size":            50,
 		"max_nodes":            500,
 		"reload_interval":      "5m",
+		"mode":                 "bulk",
+		"lookup_timeout":       "2s",
+		"cache":                map[string]any{"size": 50, "negative_ttl": "1m"},
 	})
 	require.NoError(t, err)
 	require.Equal(t, "https://puppetdb:8081", cfg.Endpoint)
@@ -102,5 +108,9 @@ func TestDecodeEverySetting(t *testing.T) {
 	require.Equal(t, 50, cfg.PageSize)
 	require.Equal(t, 500, cfg.MaxNodes)
 	require.Equal(t, "5m0s", cfg.ReloadInterval.String())
+	require.Equal(t, "bulk", cfg.Mode)
+	require.Equal(t, "2s", cfg.LookupTimeout.String())
+	require.Equal(t, lookupsource.CacheConfig{Enabled: true, Size: 50, TTL: 30 * time.Minute, NegativeTTL: time.Minute}, cfg.Cache,
+		"a partial cache block keeps the other defaults")
 	require.NoError(t, cfg.Validate())
 }
