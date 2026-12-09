@@ -1,0 +1,79 @@
+type: dt_edge_processing
+
+tests:
+  config:
+    endpoint: localhost:0
+    tenant_uuid: syn00001
+
+scope_name: github.com/dynatrace/dynatrace-bindplane-otel-contrib/receiver/dtedgeprocessingreceiver
+
+status:
+  codeowners:
+    active: [ dynatrace/team-dynatrace-bindplane-maintainers ]
+  class: receiver
+  stability:
+    alpha: [ logs, metrics ]
+  distributions: [ ]
+  warnings: [ ]
+
+attributes:
+  configuration:
+    description: Ingest domain table the batch targets, e.g. logs.
+    type: string
+
+telemetry:
+  metrics:
+    dtedgeprocessing_receive_batch_compressed_size:
+      enabled: true
+      stability: alpha
+      description: >-
+        Compressed size of a received record batch. Together with
+        dtedgeprocessing_receive_batch_uncompressed_size it gives the per-batch
+        compression ratio.
+      unit: By
+      attributes: [ configuration ]
+      histogram:
+        value_type: int
+        bucket_boundaries:
+          [ 256, 512, 1024, 2048, 4096, 8192, 16384, 65536, 262144, 1048576,
+            4194304, 16777216 ]
+
+    dtedgeprocessing_receive_batch_deserialization_duration:
+      enabled: true
+      stability: alpha
+      description: >-
+        Time to deserialize one record batch: decompression, parsing and
+        conversion to pdata. Excludes downstream delivery. Use this to detect
+        performance regressions and size CPU budgets.
+      unit: ms
+      attributes: [ configuration ]
+      histogram:
+        value_type: double
+        bucket_boundaries:
+          [ 1, 2.5, 5, 10, 15, 20, 25, 35, 50, 100, 1000, 10000 ]
+
+    dtedgeprocessing_receive_batch_uncompressed_size:
+      enabled: true
+      stability: alpha
+      description: >-
+        Decompressed size of a received record batch. Together with
+        dtedgeprocessing_receive_batch_compressed_size it gives the per-batch
+        compression ratio.
+      unit: By
+      attributes: [ configuration ]
+      histogram:
+        value_type: int
+        bucket_boundaries:
+          [ 256, 512, 1024, 2048, 4096, 8192, 16384, 65536, 262144, 1048576,
+            4194304, 16777216, 67108864, 268435456 ]
+
+    dtedgeprocessing_receive_request_size:
+      enabled: true
+      stability: alpha
+      description: Size of the compressed payload received over the wire.
+      unit: By
+      histogram:
+        value_type: int
+        bucket_boundaries:
+          [ 4096, 8192, 16384, 51200, 102400, 256000, 512000, 1048576, 2621440,
+            5242880, 10485760, 26214400, 52428800, 104857600, 262144000 ]
