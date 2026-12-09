@@ -1,9 +1,5 @@
 module github.com/dynatrace/dynatrace-bindplane-otel-contrib/exporter/dtedgeprocessingexporter
 
-// Minimum Go version matches the bindplane-otel-collector floor
-// (https://github.com/observIQ/bindplane-otel-collector/blob/main/go.mod)
-// so the collector distro never has to upgrade Go to consume this module.
-// The OTel collector deps track the same floor; keep these in lockstep.
 go 1.26.11
 
 require (

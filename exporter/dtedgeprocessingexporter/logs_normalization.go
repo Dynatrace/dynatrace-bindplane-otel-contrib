@@ -23,7 +23,7 @@ import (
 
 // keyOrderForStatusMapping is the in-order representation of the order on how to normalize the status field
 // The order is coming from our public docs
-// https://docs.dynatrace.com/docs/ingest-from/opentelemetry/otlp-api/ingest-logs#otlp-structured-logs#otlp-structured-logs#raw-data-model
+// https://docs.dynatrace.com/docs/ingest-from/opentelemetry/otlp-api/ingest-logs#raw-data-model
 // "... evaluated in the order presented in the list, and is case-insensitive: loglevel, status, severity, level, syslog.severity."
 var keyOrderForStatusMapping = []string{
 	keyLoglevel,
