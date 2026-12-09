@@ -40,6 +40,7 @@ pkg/                Public utility packages
 | [azureblobpollingreceiver](receiver/azureblobpollingreceiver) | Continuously polls Azure Blob Storage at configurable intervals for new data |
 | [azureblobrehydrationreceiver](receiver/azureblobrehydrationreceiver) | Rehydrates OTLP data from Azure Blob Storage that was stored using the Azure Blob exporter |
 | [bindplaneauditlogs](receiver/bindplaneauditlogs) | Collects audit logs from a Bindplane instance via API |
+| [dtedgeprocessingreceiver](receiver/dtedgeprocessingreceiver) | Receives BIRB bulks from Dynatrace edge processing and converts them to logs and metrics *(alpha)* |
 | [gcspubsubeventreceiver](receiver/gcspubsubeventreceiver) | Consumes GCS event notifications via Google Cloud Pub/Sub and emits object contents as log records |
 | [googlecloudstoragerehydrationreceiver](receiver/googlecloudstoragerehydrationreceiver) | Rehydrates OTLP data from Google Cloud Storage that was stored using the GCS exporter |
 | [httpreceiver](receiver/httpreceiver) | Collects logs from services via HTTP |
