@@ -1,0 +1,129 @@
+type: dynatrace
+
+scope_name: github.com/dynatrace/dynatrace-bindplane-otel-contrib/exporter/dtedgeprocessingexporter
+
+status:
+  codeowners:
+    active: [ dynatrace/team-dynatrace-bindplane-maintainers ]
+  class: exporter
+  stability:
+    alpha: [traces, metrics, logs]
+  distributions: [Bindplane]
+
+sending_queue:
+  support: default
+
+tests:
+  config:
+    tenant_uuid: syn00001
+    # Without an explicit endpoint the exporter derives the live tenant URL and
+    # the generated lifecycle test would send real data to it. Point it at a
+    # closed local port instead so the test stays hermetic.
+    endpoint: http://127.0.0.1:1
+  # The generated lifecycle test starts a real exporter and pushes one log,
+  # which the http client sends over a keep-alive connection. Those persistConn
+  # read/write goroutines belong to net/http and are reaped by the runtime, not
+  # by the component, so goleak flags them as false positives. Ignore only those
+  # two functions (matched anywhere in the stack) so genuine leaks still fail.
+  goleak:
+    ignore:
+      any:
+        - "net/http.(*persistConn).readLoop"
+        - "net/http.(*persistConn).writeLoop"
+
+attributes:
+  configuration:
+    description: Ingest domain table the batch targets, e.g. logs.
+    type: string
+  dt.tenant.uuid:
+    description: Dynatrace environment (tenant) identifier the batch was delivered to, e.g. abc12345.
+    type: string
+  exporter:
+    description: Component ID of the exporter instance reporting the metric, e.g. dynatrace/primary.
+    type: string
+  exporter_type:
+    description: Type of the exporter instance reporting the metric, e.g. dynatrace.
+    type: string
+
+telemetry:
+  metrics:
+    dtedgeprocessing_export_batch_compressed_size:
+      enabled: true
+      stability: alpha
+      description: >-
+        On-wire size of one IRB batch produced by the exporter: the
+        uncompressed batch header plus the zstd-compressed batch contents
+        (batch metadata and records). Counted when the batch is produced,
+        before bulk assembly, so a batch that bulk assembly later drops or
+        rejects is still counted, and a retried export counts its batches
+        again. Together with dtedgeprocessing_export_batch_uncompressed_size it
+        gives the per-batch compression ratio.
+      unit: By
+      attributes: [configuration]
+      histogram:
+        value_type: int
+        # An IRB batch is capped at 15 MiB (birb.DefaultIRBBatchSizeLimit), so
+        # the boundaries stop at 16 MiB. The low end is dense because typical
+        # batches are well under 1 KiB.
+        bucket_boundaries:
+          [256, 512, 1024, 2048, 4096, 8192, 16384, 65536, 262144, 1048576,
+           4194304, 16777216]
+
+    dtedgeprocessing_export_batch_uncompressed_size:
+      enabled: true
+      stability: alpha
+      description: >-
+        Uncompressed size of one IRB batch produced by the exporter, summed
+        over the batch header and every NobeX object in it. Counted when the
+        batch is produced, on the same terms as
+        dtedgeprocessing_export_batch_compressed_size, which it pairs with to
+        give the per-batch compression ratio.
+      unit: By
+      attributes: [configuration]
+      histogram:
+        value_type: int
+        bucket_boundaries:
+          [256, 512, 1024, 2048, 4096, 8192, 16384, 65536, 262144, 1048576,
+           4194304, 16777216]
+
+    dtedgeprocessing_export_conversion_duration:
+      enabled: true
+      stability: alpha
+      description: >-
+        Time to convert one pdata payload into IRB batches: record encoding
+        plus compression. Excludes bulk assembly and delivery. Recorded once
+        per export attempt, not once per batch, after the conversion and
+        before delivery: a failed delivery still counts, and a retried export
+        is timed again. Logs and metrics are timed; the traces pipeline is
+        not. Use this to detect performance regressions and size CPU budgets.
+      unit: ms
+      attributes: [configuration]
+      histogram:
+        value_type: double
+        bucket_boundaries:
+          [0.1, 0.25, 0.5, 1, 2.5, 5, 10, 25, 50, 100, 500, 1000]
+
+    # Unlike the other metrics here, this one uses the generic otelcol_exporter_*
+    # namespace instead of this component's dtedgeprocessing_* prefix, and carries
+    # the exporter / exporter_type identity attributes. That is deliberate: the
+    # metric is exporter-agnostic and we intend to upstream it to exporterhelper,
+    # which is easier if it already matches that convention. Keep it generic.
+    exporter_raw_bytes:
+      enabled: true
+      stability: alpha
+      description: >-
+        Total uncompressed IRB bytes delivered to the tenant: the sum of each
+        batch's header plus uncompressed NobeX objects, over every batch in a
+        bulk the tenant accepted with a 2xx response. Counted once per
+        accepted bulk, after the response is read. A bulk whose delivery
+        failed is not counted, so a retried export is only counted when it
+        finally succeeds. This is the delivered counterpart of the
+        dtedgeprocessing_export_batch_uncompressed_size histogram, which is
+        recorded before delivery regardless of outcome. The name follows the
+        generic otelcol_exporter_* convention rather than this component's
+        dtedgeprocessing_* prefix because the metric is exporter-agnostic and
+        is intended to be upstreamed to exporterhelper.
+      unit: By
+      attributes: [configuration, exporter, exporter_type, dt.tenant.uuid]
+      sum:
+        value_type: int
