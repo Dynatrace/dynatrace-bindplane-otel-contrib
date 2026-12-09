@@ -1,0 +1,176 @@
+# Configs in the flat shape of the Bindplane lookup processor. The first group
+# transcribes that processor's config validation cases (config_test.go); the
+# second is what Bindplane renders for each source.
+
+# --- Bindplane config validation cases ---
+lookup/missing_context: {}
+lookup/missing_field:
+  context: body
+lookup/negative_reload_interval:
+  context: body
+  field: ip
+  reload_interval: -1s
+lookup/invalid_context:
+  context: invalid
+  field: field
+  csv: csv
+lookup/missing_source:
+  context: body
+  field: ip
+lookup/multiple_sources:
+  context: body
+  field: ip
+  csv: csv
+  redis:
+    address: localhost:6379
+lookup/invalid_source_type:
+  context: body
+  field: ip
+  csv: csv
+  source_type: bogus
+lookup/source_type_mismatch:
+  context: body
+  field: ip
+  csv: csv
+  source_type: redis
+lookup/negative_cache_max_entries:
+  context: body
+  field: ip
+  csv: csv
+  cache_max_entries: -1
+lookup/valid_cache_max_entries:
+  context: body
+  field: ip
+  csv: csv
+  cache_max_entries: 500
+lookup/redis_missing_address:
+  context: body
+  field: ip
+  redis: {}
+lookup/api_missing_url:
+  context: body
+  field: ip
+  api: {}
+lookup/valid_body_context_with_csv:
+  csv: csv
+  context: body
+  field: field
+lookup/valid_attributes_context_with_csv:
+  csv: csv
+  context: attributes
+  field: field
+lookup/valid_resource_context_with_csv:
+  csv: csv
+  context: resource.attributes
+  field: field
+lookup/valid_json:
+  json: lookup.json
+  context: body
+  field: field
+lookup/valid_json_with_explicit_source_type:
+  json: lookup.json
+  context: body
+  field: field
+  source_type: json
+lookup/json_source_type_mismatch:
+  csv: csv
+  context: body
+  field: field
+  source_type: json
+lookup/multiple_sources_csv_and_json:
+  csv: csv
+  json: lookup.json
+  context: body
+  field: field
+lookup/valid_redis:
+  context: attributes
+  field: user_id
+  redis:
+    address: redis:6379
+    key_prefix: u
+lookup/valid_api:
+  context: attributes
+  field: host
+  api:
+    url: https://example.com/${fieldValue}
+lookup/valid_api_with_explicit_source_type:
+  context: attributes
+  field: host
+  source_type: api
+  api:
+    url: https://example.com/${fieldValue}
+
+# --- Rendered by Bindplane ---
+lookup/rendered_csv:
+  context: attributes
+  field: ip
+  csv: /etc/otel/lookups.csv
+  reload_interval: 30s
+lookup/rendered_json:
+  context: resource.attributes
+  field: host.name
+  json: /etc/otel/lookups.json
+  reload_interval: 2m
+lookup/rendered_redis:
+  context: attributes
+  field: user_id
+  source_type: redis
+  redis:
+    address: "redis.internal:6379"
+    username: svc
+    password: s3cret
+    db: 2
+    tls: true
+    key_prefix: lookup
+    dial_timeout: 3s
+    lookup_timeout: 4s
+  cache_enabled: true
+  cache_ttl: 10m
+  cache_max_entries: 5000
+  storage: "file_storage"
+lookup/rendered_redis_defaults:
+  context: attributes
+  field: user_id
+  source_type: redis
+  redis:
+    address: "redis.internal:6379"
+    db: 0
+    tls: false
+lookup/rendered_api:
+  context: resource.attributes
+  field: host.name
+  source_type: api
+  api:
+    url: "https://cmdb.internal/hosts/${fieldValue}"
+    method: GET
+    headers:
+      "Authorization": "Bearer token"
+    timeout: 2s
+    lookup_timeout: 6s
+    max_retries: 5
+    initial_delay: 50ms
+    retry_multiplier: 3
+    response_mapping:
+      "team": "data.owner.team"
+  cache_enabled: true
+  cache_ttl: 5m
+  cache_max_entries: 100000
+lookup/rendered_api_zero_defaults:
+  context: resource.attributes
+  field: host.name
+  source_type: api
+  api:
+    url: "https://cmdb.internal/hosts/${fieldValue}"
+    method:
+    max_retries: 0
+    retry_multiplier: 0
+  cache_ttl: 0s
+  cache_max_entries: 0
+lookup/rendered_puppetdb:
+  context: resource.attributes
+  field: host.name
+  puppetdb:
+    endpoint: https://puppetdb.internal:8081
+    facts:
+      facts.os.family: os.family
+  reload_interval: 15m
