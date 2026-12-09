@@ -1,1 +1,4 @@
 * @dynatrace/team-dynatrace-bindplane-maintainers @pirgeo @mrsillydog @jsirianni @dpaasman00 @briangardner
+
+# Dynatrace edge processing components
+/pkg/dt-protocols/ @dynatrace/team-dtedgecomponents-contributors @dynatrace/team-dynatrace-bindplane-maintainers
