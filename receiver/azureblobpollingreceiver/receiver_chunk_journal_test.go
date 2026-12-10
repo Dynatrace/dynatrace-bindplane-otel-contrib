@@ -341,3 +341,26 @@ func TestPollingReceiver_Journal_AgedEntryNotTombstonedWhileFinalizing(t *testin
 	require.Contains(t, replayed, "held"+tc.ext)
 	require.Equal(t, held.Offset, replayed["held"+tc.ext].Offset)
 }
+
+func TestPollingReceiver_finalizeAgedBlobs_ChunkedFlushBlobGoneDropsEntry(t *testing.T) {
+	// A blob deleted between chunks of a seal flush, after a mid-flush save re-tracked its entry, is
+	// dropped and tombstoned rather than left for every later poll to flush again.
+	tc := chunkCases[1]
+	content := []byte("{\"k\":\"a\"}\n{\"k\":\"b\"}\n{\"k\":\"c\"}\n") // 10-byte lines
+	blob := &chunkedBlob{content: content, failRead: map[int]error{2: blobNotFoundErr()}}
+	store := newBatchStore()
+	next := &flakyLogs{}
+	r := chunkJournalReceiver(store, tc, blob.serve, next, 10)
+	startTestJournal(t, r)
+	_, mark := store.lastBatch()
+
+	r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {LastModified: chunkLM}})
+	require.Equal(t, []string{"a"}, next.delivered(), "the chunk before the delete is delivered")
+	r.mut.Lock()
+	_, ok := r.checkpoint.ProgressFor("b.json")
+	r.mut.Unlock()
+	require.False(t, ok, "the mid-flush entry is dropped")
+	waitJournalIdle(t, r)
+	require.Equal(t, map[string]bool{"b.json": true}, journalWritesSince(t, store, mark), "its last journal write is a tombstone")
+	mockOf(r).AssertNotCalled(t, "DeleteBlob", mock.Anything, mock.Anything, mock.Anything)
+}

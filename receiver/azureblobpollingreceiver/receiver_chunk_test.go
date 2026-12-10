@@ -446,14 +446,15 @@ func TestPollingReceiver_processBlobIncremental_MidBlobReadOutcomes(t *testing.T
 		return prog
 	}
 
-	t.Run("blob deleted mid-read keeps committed progress", func(t *testing.T) {
+	t.Run("blob deleted mid-read drops its entry", func(t *testing.T) {
 		blob := &chunkedBlob{content: content, failRead: map[int]error{2: blobNotFoundErr()}}
 		cp := NewPollingCheckpoint()
 		r := chunkReceiver(tc, blob, cp, &flakyLogs{}, 16, 0)
 		processed, err := r.processBlobIncremental(context.Background(), &azureblob.BlobInfo{Name: "b.json", Size: int64(len(content)), LastModified: chunkLM})
 		require.NoError(t, err)
 		require.True(t, processed, "records from the first chunk were emitted")
-		require.Greater(t, afterFirstChunk(cp).Offset, int64(0))
+		_, ok := cp.ProgressFor("b.json")
+		require.False(t, ok, "the blob is gone, so nothing is left to finalize")
 	})
 
 	t.Run("permanent error mid-read quarantines and keeps the offset", func(t *testing.T) {
