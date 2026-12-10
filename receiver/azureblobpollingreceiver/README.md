@@ -82,6 +82,8 @@ Gzip-compressed blobs cannot be range-read, so they are read whole; incremental 
 - **Duplicate delivery.** Each growth re-reads and re-decompresses the whole blob, so already-delivered records are emitted again (at-least-once, not lost). Uncompressed blobs avoid this via byte-offset tracking; gzip cannot.
 - **Same-second final append.** Azure `LastModified` is second-grained, so a final append landing in the same clock second as the read that consumed the blob does not change `LastModified` and is not re-read. The uncompressed formats recover such an append with a final seal-time flush; the gzip path cannot range-tail, so under `delete_on_read` that last same-second append can be deleted unread.
 
+A gzip blob whose latest read failed is retried each poll and ages from its latest `LastModified`, or from the failed read's time if a resumed read found the blob rewritten. If it ages out before a read succeeds, its entry is dropped and logged as an error, and the blob is neither deleted nor sealed.
+
 `otlp` blobs are written once rather than grown, so they too are read whole.
 
 Delivery is **at-least-once**: no *valid* record is lost, though a record may be delivered more than once (for example after a restart without a storage extension, or if a blob is rewritten). Data that cannot be parsed or delivered is dropped as described in [Invalid data and dropped blobs](#invalid-data-and-dropped-blobs). Use a [storage extension](#using-storage-extension-configuration) to persist per-blob progress across restarts.
