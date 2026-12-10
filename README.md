@@ -22,6 +22,7 @@ internal/           Shared internal packages
   tools/            Build tools and development dependencies
 pkg/                Public utility packages
   counter/          Telemetry counting grouped by resource and attributes
+  dt-protocols/     Dynatrace ingest wire formats: BIRB transport, NobeX encoding, environment IDs
   expr/             Expression evaluation against OTEL data structures
   osinfo/           OS information retrieval
   snapshot/         Snapshot collection and filtering
