@@ -93,6 +93,11 @@ func TestIsSfmMetric(t *testing.T) {
 			want:      true,
 		},
 		{
+			name:      "dt.managed_by=dynatrace-operator",
+			configure: func(a pcommon.Map) { a.PutStr(dtManagedByKey, dtManagedByDynatraceOperatorValue) },
+			want:      true,
+		},
+		{
 			name:      "dt.managed_by=other-value",
 			configure: func(a pcommon.Map) { a.PutStr(dtManagedByKey, "otelcol") },
 			want:      false,

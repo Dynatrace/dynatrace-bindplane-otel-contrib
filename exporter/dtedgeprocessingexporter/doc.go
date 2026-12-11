@@ -63,7 +63,8 @@
 //
 // convertMetrics classifies each metric by data-point attribute via
 // [isSfmMetric]: metrics whose first data point carries
-// dt.managed_by=bindplane route through [createSfmMetricIRB]
+// dt.managed_by=bindplane or dt.managed_by=dynatrace-operator route
+// through [createSfmMetricIRB]
 // (sfm_metrics_to_irb.go); everything else goes through the generic path
 // below. A single scope can produce both a generic and an SFM IRB in the
 // same request, since a resource can carry both kinds of metrics. Both
