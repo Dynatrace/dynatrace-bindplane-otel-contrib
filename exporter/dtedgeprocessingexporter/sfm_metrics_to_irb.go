@@ -28,7 +28,8 @@ import (
 // RESERVED WIRE CONTRACT — DO NOT SET FROM CUSTOMER OR THIRD-PARTY CODE.
 //
 // The dt.managed_by attribute is a Dynatrace-reserved key. It may be
-// stamped ONLY by Bindplane collectors or Dynatrace-owned processors that
+// stamped ONLY by Bindplane collectors, the Dynatrace Operator, or
+// Dynatrace-owned processors that
 // are authoritative about the origin of the data. Setting this attribute
 // on data points from customer pipelines, arbitrary OpenTelemetry
 // processors, or any code path Dynatrace does not control constitutes
@@ -38,19 +39,20 @@ import (
 // semantics than customer-owned telemetry and/or might be dropped.
 //
 // Data-point-attribute-based SFM routing: a metric whose data points carry
-// dt.managed_by="bindplane" is Bindplane-managed self-monitoring data and
-// routes to SYSTEM_METRICS. All other metrics go to METRICS/generic.
+// dt.managed_by="bindplane" or dt.managed_by="dynatrace-operator" is
+// self-monitoring data and routes to SYSTEM_METRICS. All other metrics go to METRICS/generic.
 // A single resource can carry both kinds, so the check has to run per
 // metric. Points on the same metric are assumed homogeneous
-// (a Bindplane pipeline stamps the attribute uniformly across
+// (a managing pipeline stamps the attribute uniformly across
 // a metric's points), so the first data point is assumed to be representative.
 const (
-	dtManagedByKey            = "dt.managed_by"
-	dtManagedByBindplaneValue = "bindplane"
+	dtManagedByKey                    = "dt.managed_by"
+	dtManagedByBindplaneValue         = "bindplane"
+	dtManagedByDynatraceOperatorValue = "dynatrace-operator"
 )
 
 // isSfmMetric reports whether the metric's data points carry the
-// Bindplane self-monitoring marker (see [dtManagedByKey]). Metrics with
+// self-monitoring marker (see [dtManagedByKey]). Metrics with
 // no data points fall through to the generic path.
 func isSfmMetric(metric pmetric.Metric) bool {
 	attrs, ok := firstDataPointAttrs(metric)
@@ -58,7 +60,15 @@ func isSfmMetric(metric pmetric.Metric) bool {
 		return false
 	}
 	v, ok := attrs.Get(dtManagedByKey)
-	return ok && v.Type() == pcommon.ValueTypeStr && v.Str() == dtManagedByBindplaneValue
+	if !ok || v.Type() != pcommon.ValueTypeStr {
+		return false
+	}
+	switch v.Str() {
+	case dtManagedByBindplaneValue, dtManagedByDynatraceOperatorValue:
+		return true
+	default:
+		return false
+	}
 }
 
 // firstDataPointAttrs returns the attribute map of the metric's first
