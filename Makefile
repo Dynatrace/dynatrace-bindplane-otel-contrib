@@ -401,6 +401,7 @@ gosec:
 			./receiver/gcspubsubeventreceiver) EXCLUDES="-exclude-dir=internal/metadata" ;; \
 			./receiver/pcapreceiver) EXCLUDES="-exclude-dir=internal/metadata" ;; \
 			./extension/opampgateway) EXCLUDES="-exclude-dir=internal/metadata" ;; \
+			./receiver/dtedgeprocessingreceiver) EXCLUDES="-exclude-dir=internal/metadata" ;; \
 		esac; \
 		(cd "$$dir" && \
 			echo "running gosec in $$dir" && \
