@@ -41,9 +41,8 @@
 //	Go package:       dtedgeprocessingreceiver
 //	Module:           github.com/dynatrace/dynatrace-bindplane-otel-contrib/receiver/dtedgeprocessingreceiver
 //
-// The exporter counterpart (exporter/dtedgeprocessingexporter) uses the same
-// type string under exporters:; the collector keys components by (kind, type)
-// so there is no collision.
+// The exporter counterpart (exporter/dtedgeprocessingexporter) registers
+// under exporters: with the type string dynatrace.
 //
 // # Configuration
 //
