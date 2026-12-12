@@ -111,7 +111,7 @@ require (
 	go.opentelemetry.io/otel/metric v1.47.0
 	go.opentelemetry.io/otel/trace v1.47.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 )
 
 replace github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/puppetdbsource => ../../pkg/puppetdbsource
