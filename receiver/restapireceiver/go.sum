@@ -1,7 +1,7 @@
 github.com/Microsoft/go-winio v0.6.4 h1:kJF2pamtYCWXf0xAT8sAkwKC0pMl2HYBrRPHAqyUc+g=
 github.com/Microsoft/go-winio v0.6.4/go.mod h1:1xl5JXG4ze/m74GH6Dc4Mwxfc3VL5siRVQjIAlHH07U=
-github.com/akamai/AkamaiOPEN-edgegrid-golang/v15 v15.0.0 h1:zjoAdWcdz/kxGfWepo82d/g2azMy6ACXNvYWY9Wlc1I=
-github.com/akamai/AkamaiOPEN-edgegrid-golang/v15 v15.0.0/go.mod h1:DatHtsq7q6pp/iCTNWLlLiJR4hcrntNDl3HSiugQ6cc=
+github.com/akamai/AkamaiOPEN-edgegrid-golang/v15 v15.1.0 h1:hSVgadBNB7m6JcIkxgMqGXbRLauiFimq8XJiOtLWHaw=
+github.com/akamai/AkamaiOPEN-edgegrid-golang/v15 v15.1.0/go.mod h1:s1GhRxefFsmC4PYxyQdI5wcfL5nMqfHvHAkEzaaxFqI=
 github.com/benbjohnson/clock v1.3.5 h1:VvXlSJBzZpA/zum6Sj74hxwYI2DIxRWuNIoXAzHZz5o=
 github.com/benbjohnson/clock v1.3.5/go.mod h1:J11/hYXuz8f4ySSvYwY0FKfm+ezbsZBKZxNJlLklBHA=
 github.com/cenkalti/backoff/v4 v4.3.0 h1:MyRJ/UdXutAwSAT+s3wNd7MfTIcy71VQueUuFK343L8=
