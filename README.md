@@ -144,7 +144,7 @@ make tidy
 
 `make build-collector` builds a replica of the DBDOT collector from this working tree; no collector checkout is needed. The binary lands in `build/collector_<os>_<arch>`.
 
-The build is [ocb](https://opentelemetry.io/docs/collector/custom-collector/)-driven. [`internal/dbdot/manifest.yaml`](internal/dbdot/manifest.yaml) is a copy of the collector repo's manifest; `make build-collector` writes a version of it that `replace`s every contrib module with its on-disk path. See [`internal/dbdot/README.md`](internal/dbdot/README.md) for how the replica is kept in sync.
+The build is [ocb](https://opentelemetry.io/docs/collector/custom-collector/)-driven. [`internal/dbdot/manifest.yaml`](internal/dbdot/manifest.yaml) is a copy of the collector repo's manifest; its `path:` entries and local `replaces` build every contrib module from your working tree, and the binary uses the same opamp connection extension entry point as DBDOT. See [`internal/dbdot/README.md`](internal/dbdot/README.md) for how the replica is kept in sync.
 
 ## License
 

@@ -38,11 +38,23 @@ OCB_VERSION ?= v0.166.0
 OCB ?= $(shell command -v $${OCB:-builder} 2>/dev/null || echo $${GOBIN:-$$HOME/go/bin}/builder)
 
 # DBDOT replica build. internal/dbdot/manifest.yaml mirrors the collector repo's
-# ocb manifest; the build writes a copy of it that replaces every contrib module
-# with its on-disk path, so the collector is built from this working tree.
+# ocb manifest, with `path:` entries and local replaces that build every contrib
+# module from this working tree. ocb generates into DBDOT_BUILD_DIR, which is
+# fixed by the manifest's dist.output_path (its replaces are relative to it).
 DBDOT_MANIFEST := internal/dbdot/manifest.yaml
-DBDOT_BUILD_DIR := $(OUTDIR)/dbdot
-LOCAL_MANIFEST := $(OUTDIR)/manifest.local.yaml
+DBDOT_BUILD_DIR := build/dbdot
+CONTRIB_MODULE_PREFIX := github.com/dynatrace/dynatrace-bindplane-otel-contrib/
+
+# DBDOT identity values stamped into the opamp connection extension. These are
+# the DISTRO=full values from the collector Makefile.
+AGENT_NAME = com.dynatrace.bindplane.otel.collector
+AGENT_DESCRIPTION = Dynatrace Bindplane Distribution of OpenTelemetry Collector
+PRODUCT_NAME = dynatrace-bindplane-otel-collector
+STDERR_LOG_NAME = $(subst -,_,$(PRODUCT_NAME)).err
+OPAMP_EXT_MODULE = github.com/dynatrace/dynatrace-bindplane-otel-collector/extension/opampconnectionextension
+OPAMP_EXT_COLLECTOR_PKG = $(OPAMP_EXT_MODULE)/internal/collector
+OPAMP_EXT_SERVICE_PKG = $(OPAMP_EXT_MODULE)/internal/service
+OPAMP_EXT_PACKAGESTATE_PKG = $(OPAMP_EXT_MODULE)/packagestate
 
 GIT_HASH ?= $(shell git rev-parse HEAD)
 BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -51,10 +63,19 @@ BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 # 'embed_library' used by the telemetry generator receiver to use blitz (PR#3525)
 AGENT_BUILD_TAGS = embed_library
 
+# AGENT_LDFLAGS mirrors the collector Makefile: version + git hash + build date,
+# plus the DBDOT identity values for the opamp connection extension.
 AGENT_LDFLAGS = -s -w \
+	-X main.version=$(VERSION) \
+	-X main.gitHash=$(GIT_HASH) \
+	-X main.date=$(BUILD_DATE) \
 	-X github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/version.version=$(VERSION) \
 	-X github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/version.gitHash=$(GIT_HASH) \
-	-X github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/version.date=$(BUILD_DATE)
+	-X github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/version.date=$(BUILD_DATE) \
+	-X $(OPAMP_EXT_COLLECTOR_PKG).buildName=$(AGENT_NAME) \
+	-X '$(OPAMP_EXT_COLLECTOR_PKG).buildDescription=$(AGENT_DESCRIPTION)' \
+	-X $(OPAMP_EXT_PACKAGESTATE_PKG).collectorPackageName=$(PRODUCT_NAME) \
+	-X $(OPAMP_EXT_SERVICE_PKG).stderrLogName=$(STDERR_LOG_NAME)
 
 # Installs the ocb builder at the pinned version. The single source of truth
 # for the ocb version — CI workflows call this instead of pinning their own.
@@ -67,94 +88,86 @@ install-ocb:
 .PHONY: build-all
 build-all: _build-setup
 	$(MAKE) _build-linux _build-darwin _build-windows
-	$(MAKE) _cleanup-build
 
 .PHONY: build-linux
 build-linux: _build-setup
 	$(MAKE) _build-linux
-	$(MAKE) _cleanup-build
 
 .PHONY: build-darwin
 build-darwin: _build-setup
 	$(MAKE) _build-darwin
-	$(MAKE) _cleanup-build
 
 .PHONY: build-windows
 build-windows: _build-setup
 	$(MAKE) _build-windows
-	$(MAKE) _cleanup-build
 
 .PHONY: build-linux-amd64
 build-linux-amd64: _build-setup
 	$(MAKE) _build-linux-amd64
-	$(MAKE) _cleanup-build
 
 .PHONY: build-linux-arm64
 build-linux-arm64: _build-setup
 	$(MAKE) _build-linux-arm64
-	$(MAKE) _cleanup-build
 
 .PHONY: build-linux-arm
 build-linux-arm: _build-setup
 	$(MAKE) _build-linux-arm
-	$(MAKE) _cleanup-build
 
 .PHONY: build-linux-ppc64
 build-linux-ppc64: _build-setup
 	$(MAKE) _build-linux-ppc64
-	$(MAKE) _cleanup-build
 
 .PHONY: build-linux-ppc64le
 build-linux-ppc64le: _build-setup
 	$(MAKE) _build-linux-ppc64le
-	$(MAKE) _cleanup-build
 
 .PHONY: build-darwin-amd64
 build-darwin-amd64: _build-setup
 	$(MAKE) _build-darwin-amd64
-	$(MAKE) _cleanup-build
 
 .PHONY: build-darwin-arm64
 build-darwin-arm64: _build-setup
 	$(MAKE) _build-darwin-arm64
-	$(MAKE) _cleanup-build
 
 .PHONY: build-windows-amd64
 build-windows-amd64: _build-setup
 	$(MAKE) _build-windows-amd64
-	$(MAKE) _cleanup-build
 
 .PHONY: build-windows-arm64
 build-windows-arm64: _build-setup
 	$(MAKE) _build-windows-arm64
-	$(MAKE) _cleanup-build
 
 .PHONY: build-collector
 build-collector: _build-setup
 	$(MAKE) _build-collector
-	$(MAKE) _cleanup-build
 
 ## Private build targets
 
+# Generates the DBDOT sources once; the per-arch targets then only compile.
 .PHONY: _build-setup
 _build-setup: install-ocb
-	@echo "Generating ocb manifest with local contrib modules..."
-	@mkdir -p $(OUTDIR)
-	@: > $(OUTDIR)/contrib-replaces.yaml
-	@for gomod in $$(find . -name go.mod -not -path "./internal/tools/*" -not -path "./$(OUTDIR)/*" -not -path "*/vendor/*" | sort); do \
-		dir=$$(dirname "$$gomod"); \
-		modpath=$$(awk '/^module /{print $$2; exit}' "$$gomod"); \
-		echo "  - $$modpath => $(CURDIR)/$${dir#./}" >> $(OUTDIR)/contrib-replaces.yaml; \
-	done
-	@grep -q '^replaces:' $(DBDOT_MANIFEST) || { echo "$(DBDOT_MANIFEST) has no replaces: section"; exit 1; }
-	@awk -v rf="$(OUTDIR)/contrib-replaces.yaml" -v out="$(abspath $(DBDOT_BUILD_DIR))" \
-		'/^replaces:/{print; while ((getline line < rf) > 0) print line; next} \
-		/^  output_path:/{print "  output_path: " out; next} {print}' \
-		$(DBDOT_MANIFEST) > $(LOCAL_MANIFEST)
-
-.PHONY: _cleanup-build
-_cleanup-build:
-	rm -f $(LOCAL_MANIFEST) $(OUTDIR)/contrib-replaces.yaml
+	@if [ ! -x "$(OCB)" ]; then \
+		echo "ocb not found at $(OCB). Install with: make install-ocb"; \
+		exit 1; \
+	fi
+	@mkdir -p $(DBDOT_BUILD_DIR)
+	$(OCB) --config $(DBDOT_MANIFEST) --skip-compilation
+	@# Use the opamp connection extension's entry point, as the collector's
+	@# `make agent` does, and drop ocb's run helpers that it replaces.
+	cd $(DBDOT_BUILD_DIR) && go mod download $(OPAMP_EXT_MODULE) && \
+		cat "$$(go list -m -f '{{.Dir}}' $(OPAMP_EXT_MODULE))/cmd/main/main.go" > main.go && \
+		rm -f main_others.go main_windows.go && \
+		go mod tidy
+	@# ocb's path replaces only match the listed version, so a module requiring a
+	@# newer contrib version would silently pull the published one. Fail instead.
+	@cd $(DBDOT_BUILD_DIR) && notlocal=$$(go list -m -f '{{if not .Main}}{{.Path}} {{with .Replace}}{{.Path}}{{end}}{{end}}' all | \
+		awk -v p="$(CONTRIB_MODULE_PREFIX)" 'index($$1, p) == 1 && $$2 !~ /^\.\.?\//'); \
+	if [ -n "$$notlocal" ]; then \
+		echo "These contrib modules are not built from this working tree:"; \
+		echo "$$notlocal" | sed 's/^/  /'; \
+		echo "Add a path: or replaces entry, or raise the listed version, in $(DBDOT_MANIFEST)."; \
+		exit 1; \
+	fi
 
 .PHONY: _build-linux
 _build-linux: _build-linux-amd64 _build-linux-arm64 _build-linux-arm _build-linux-ppc64 _build-linux-ppc64le
@@ -203,11 +216,6 @@ _build-windows-arm64:
 
 .PHONY: _build-collector
 _build-collector:
-	@if [ ! -x "$(OCB)" ]; then \
-		echo "ocb not found at $(OCB). Install with: make install-ocb"; \
-		exit 1; \
-	fi
-	$(OCB) --config $(LOCAL_MANIFEST) --skip-compilation
 	cd $(DBDOT_BUILD_DIR) && CGO_ENABLED=0 go build -trimpath -tags "$(AGENT_BUILD_TAGS)" -ldflags "$(AGENT_LDFLAGS)" -o $(abspath $(OUTDIR))/collector_$(GOOS)_$(GOARCH)$(EXT) .
 
 .PHONY: clean

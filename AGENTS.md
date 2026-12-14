@@ -62,7 +62,8 @@ trailer by default; please disable or strip it before committing.
 ### Building the Collector Locally
 - `make build-collector` — Build a replica of DBDOT against the local contrib working tree (no collector checkout needed)
   - The replica's ocb manifest is `internal/dbdot/manifest.yaml`, a copy of the collector repo's manifest (see `internal/dbdot/README.md`).
-  - `_build-setup` writes a copy of it that `replace`s every contrib module with its on-disk path.
+  - Contrib components have `path:` entries and other contrib modules have local `replaces`, so every contrib module builds from the working tree; `_build-setup` fails if one doesn't.
+  - The binary uses the opamp connection extension's `main.go` and the collector's ldflags, like the collector's `make agent`.
   - `make build-linux` / `build-darwin` / `build-windows` build for that GOOS; `GOOS`/`GOARCH` are honored.
   - When the collector repo's manifest gains or drops components or fork/pin replaces, mirror the change in `internal/dbdot/manifest.yaml`.
   - `./scripts/check-dbdot-drift.sh` compares the replica with the collector's manifest on `main`; the `DBDOT Manifest Drift` workflow runs it on every PR.

@@ -23,9 +23,9 @@
 # manifest legitimately runs ahead of the collector during an OTel bump.
 #
 # Ignored on purpose:
-#   - collector-internal modules (github.com/dynatrace/dynatrace-bindplane-otel-collector/...),
-#     which the replica omits;
-#   - contrib module versions, which the build replaces with the local tree.
+#   - replaces that point at a local path: the collector's own (opampconnectionextension,
+#     pkg/report) and the replica's contrib ones;
+#   - the `path:` lines the replica adds to contrib components.
 
 set -euo pipefail
 
@@ -51,12 +51,11 @@ normalize() {
         n = index(line, " => ")
         if (n == 0) next
         mod = substr(line, 1, n - 1); val = substr(line, n + 4)
+        if (val ~ /^[.\/]/) next
         emit(section, mod, val); next
     }
     /^[[:space:]]*- gomod: / { emit(section, $3, $4) }
     function emit(s, m, v) {
-        if (m ~ /^github\.com\/dynatrace\/dynatrace-bindplane-otel-collector\//) return
-        if (m ~ /^github\.com\/dynatrace\/dynatrace-bindplane-otel-contrib\//) v = "-"
         printf "%s\t%s\t%s\n", s, m, v
     }
     ' "$1" | sort
@@ -85,7 +84,7 @@ versions=$(join -t $'\t' \
     <(awk -F'\t' '{print $1 "|" $2 "\t" $3}' "$tmp/source.tsv" | sort) |
     awk -F'\t' '$2 != $3 { split($1, k, "|"); printf "  %s %s: replica %s, collector %s\n", k[1], k[2], $2, $3 }')
 if [ -n "$versions" ]; then
-    echo "Version differences (expected while an OTel bump is in flight):"
+    echo "Version differences (expected while an OTel bump or contrib release is in flight):"
     printf '%s\n' "$versions"
     if [ -n "${GITHUB_ACTIONS:-}" ]; then
         echo "::warning title=DBDOT drift::$(printf '%s\n' "$versions" | wc -l | tr -d ' ') version difference(s) between the replica and collector manifests; see the job log."
