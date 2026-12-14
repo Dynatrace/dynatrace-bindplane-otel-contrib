@@ -1,234 +1,268 @@
-// Copyright  Dynatrace LLC
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//      http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
 
-// Package lookupprocessor provides a processor that looks up values and adds them to telemetry.
-package lookupprocessor
+package lookupprocessor // import "github.com/dynatrace/dynatrace-bindplane-otel-contrib/processor/lookupprocessor"
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/confmap"
+
+	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/processor/lookupprocessor/lookupsource"
 )
 
+// ContextID specifies where to apply the lookup.
+type ContextID string
+
+// Contexts a lookup result can be written to.
 const (
-	bodyContext       = "body"
-	attributesContext = "attributes"
-	resourceContext   = "resource.attributes"
-
-	sourceTypeCSV   = "csv"
-	sourceTypeJSON  = "json"
-	sourceTypeRedis = "redis"
-	sourceTypeAPI   = "api"
-
-	sourceTypePuppetDB = "puppetdb"
+	ContextRecord   ContextID = "record"
+	ContextResource ContextID = "resource"
+	// ContextBody writes into the log body when the body is a map. Logs only.
+	ContextBody ContextID = "body"
 )
 
-var (
-	errMissingContext     = errors.New("missing required field 'context'")
-	errMissingField       = errors.New("missing required field 'field'")
-	errInvalidContext     = errors.New("invalid context")
-	errMissingSource      = errors.New("must specify one of 'csv', 'json', 'redis', 'api', or 'puppetdb' configuration")
-	errMultipleSources    = errors.New("only one of 'csv', 'json', 'redis', 'api', or 'puppetdb' may be configured")
-	errInvalidSourceType  = errors.New("invalid source_type, must be one of 'csv', 'json', 'redis', 'api', 'puppetdb'")
-	errSourceTypeMismatch = errors.New("source_type does not match the configured source block")
-	errMissingRedisAddr   = errors.New("redis address is required")
-	errMissingAPIURL      = errors.New("api url is required")
-	errNegativeCacheMax   = errors.New("cache_max_entries must not be negative")
-	errNegativeInterval   = errors.New("reload_interval must not be negative")
-)
-
-// Config is the configuration for the processor.
-type Config struct {
-	Context    string `mapstructure:"context"`
-	Field      string `mapstructure:"field"`
-	SourceType string `mapstructure:"source_type"`
-
-	// ReloadInterval is how often the source is re-checked. Unset uses the
-	// historical 60s cadence, or 30m for PuppetDB. Re-checking an unchanged CSV
-	// costs one stat rather than a full re-read, so the default is cheap to leave
-	// alone.
-	ReloadInterval time.Duration `mapstructure:"reload_interval"`
-
-	CacheEnabled    bool          `mapstructure:"cache_enabled"`
-	CacheTTL        time.Duration `mapstructure:"cache_ttl"`
-	CacheMaxEntries int           `mapstructure:"cache_max_entries"`
-	StorageID       *component.ID `mapstructure:"storage"`
-
-	CSV      string          `mapstructure:"csv"`
-	JSON     string          `mapstructure:"json"`
-	Redis    *RedisConfig    `mapstructure:"redis"`
-	API      *APIConfig      `mapstructure:"api"`
-	PuppetDB *PuppetDBConfig `mapstructure:"puppetdb"`
-
-	// cacheKeysSet records which cache keys the configuration actually contained.
-	// createDefaultConfig fills all three, so a plain value check cannot tell a
-	// user's choice from a default, and warning on the default would fire for
-	// every existing CSV user.
-	cacheKeysSet map[string]bool
+// UnmarshalText implements encoding.TextUnmarshaler, accepting any letter case.
+func (c *ContextID) UnmarshalText(text []byte) error {
+	str := ContextID(strings.ToLower(string(text)))
+	switch str {
+	case ContextRecord, ContextResource, ContextBody:
+		*c = str
+		return nil
+	default:
+		return fmt.Errorf("invalid context %q, must be one of: record, resource, body", str)
+	}
 }
 
-// cacheKeys are the settings that only apply to a source the cache fronts.
-// storage belongs here because it names the extension the cache persists
-// through, so a source that bypasses the cache never reads it.
-var cacheKeys = []string{"cache_enabled", "cache_ttl", "cache_max_entries", "storage"}
+// Config is the configuration for the lookup processor.
+type Config struct {
+	Source SourceConfig `mapstructure:"source"`
 
-// Unmarshal records which cache keys were present before applying the config.
+	// Lookups defines the lookup rules.
+	// Each rule specifies a key expression to extract the lookup value,
+	// and one or more attribute mappings for where to write the results.
+	Lookups []LookupConfig `mapstructure:"lookups"`
+
+	// BackgroundStart lets the processor start before its source has
+	// started. See BackgroundStartConfig.
+	BackgroundStart BackgroundStartConfig `mapstructure:"background_start"`
+
+	// The fields below are the flat configuration shape, accepted so configs
+	// written for the Bindplane lookup processor work unchanged. Each half of
+	// a config (source and lookup) may use either shape. See flatconfig.go.
+
+	// Context is where Field is read and lookup results are written:
+	// "attributes", "resource.attributes", or "body" (logs only). Used with
+	// Field in place of Lookups.
+	Context string `mapstructure:"context"`
+
+	// Field is the name of the attribute (or body field) holding the lookup
+	// key. For a csv source it also names the column the key is matched
+	// against, unless key_column or key_column_index is set. Every field of
+	// the result except the matched CSV column is written next to it.
+	Field string `mapstructure:"field"`
+
+	// SourceType optionally names the source, and must match it.
+	SourceType string `mapstructure:"source_type"`
+
+	// ReloadInterval sets the source's reload_interval.
+	ReloadInterval time.Duration `mapstructure:"reload_interval"`
+
+	// The cache settings below set the source's cache. They are ignored,
+	// with a warning, for a source that has no cache.
+
+	// CacheEnabled sets the source's cache.enabled.
+	CacheEnabled bool `mapstructure:"cache_enabled"`
+
+	// CacheTTL sets the source's cache.ttl. 0 keeps the source's default.
+	CacheTTL time.Duration `mapstructure:"cache_ttl"`
+
+	// CacheMaxEntries sets the source's cache.size. 0 keeps the source's default.
+	CacheMaxEntries int `mapstructure:"cache_max_entries"`
+
+	// Storage sets the source's cache.storage.
+	Storage *component.ID `mapstructure:"storage"`
+
+	// SourceBlocks captures the remaining top-level keys. A key naming a
+	// registered source type (for example `csv: <path>` or `redis: {...}`)
+	// defines the source; any other key is rejected by Validate.
+	SourceBlocks map[string]any `mapstructure:",remain"`
+
+	// sources is the factory's registered source types, stamped into the
+	// default config so Validate can route SourceBlocks.
+	sources map[string]lookupsource.SourceFactory
+
+	// setKeys records which top-level keys the configuration contained, for
+	// settings whose zero value is meaningful or whose default is non-zero.
+	setKeys map[string]bool
+}
+
+// Unmarshal records which top-level keys were set before applying the config.
 func (cfg *Config) Unmarshal(conf *confmap.Conf) error {
 	if err := conf.Unmarshal(cfg); err != nil {
 		return err
 	}
-
-	cfg.cacheKeysSet = make(map[string]bool, len(cacheKeys))
-	for _, key := range cacheKeys {
+	cfg.setKeys = make(map[string]bool)
+	for _, key := range append([]string{"source", "background_start"}, flatCacheKeys...) {
 		if conf.IsSet(key) {
-			cfg.cacheKeysSet[key] = true
+			cfg.setKeys[key] = true
+		}
+	}
+	return nil
+}
+
+// BackgroundStartConfig controls starting the source in the background.
+//
+// When enabled, the processor starts without waiting for the source's Start
+// (for file sources, the first load). If the source fails to start, the
+// processor keeps running and retries every RetryInterval until it succeeds
+// or the processor shuts down. Until the source has started, every lookup is
+// treated as not found.
+type BackgroundStartConfig struct {
+	// Enabled turns on background start. Default: false, so a source that
+	// fails to start fails the collector startup.
+	Enabled bool `mapstructure:"enabled"`
+
+	// RetryInterval is how long to wait between attempts to start the source.
+	// Default: 30s.
+	RetryInterval time.Duration `mapstructure:"retry_interval"`
+}
+
+// SourceConfig captures the source type and its opaque settings.
+//
+// Source-specific fields are collected into Config via mapstructure's ",remain"
+// tag and decoded later in the factory's createSource with confmap, so source
+// settings get the same strict decoding as the rest of the collector config
+// (unknown keys are rejected, and types implementing confmap.Unmarshaler, such
+// as configopaque.MapList, decode through it). An alternative would be to implement confmap.Unmarshaler on Config
+// (like geoipprocessor does) to resolve the source config at unmarshal time.
+// We defer decoding to the factory because the set of available source
+// factories is not known until the factory is constructed (custom sources can
+// be injected via WithSources), so the config layer cannot look up the correct
+// factory. Both paths run during collector startup, so validation timing is
+// equivalent in practice.
+type SourceConfig struct {
+	// Type is the source type identifier (e.g., "noop", "yaml").
+	Type string `mapstructure:"type"`
+
+	// Config holds the source-specific configuration as raw map.
+	// It is decoded into the source's typed config struct by the factory
+	// at processor creation time.
+	Config map[string]any `mapstructure:",remain"`
+}
+
+// LookupConfig defines a single lookup rule.
+type LookupConfig struct {
+	// Key is an OTTL value expression for extracting the lookup key.
+	// Examples: attributes["user.id"], Trim(attributes["raw.id"]),
+	//           resource.attributes["service.name"]
+	// Required.
+	Key string `mapstructure:"key"`
+
+	// Context is the default context for destination attributes.
+	// Valid values: "record", "resource", "body" (logs only; written only
+	// when the log body is a map).
+	// Default: "record"
+	Context ContextID `mapstructure:"context"`
+
+	// Attributes defines where to write lookup results.
+	// Optional. When empty, every field of a map result is written to the
+	// lookup's context under its own name.
+	Attributes []AttributeMapping `mapstructure:"attributes"`
+
+	// ExcludeFields lists map result fields to skip when Attributes is empty, such
+	// as the key column of a CSV row.
+	// Optional.
+	ExcludeFields []string `mapstructure:"exclude_fields"`
+
+	// stringKeyOnly skips keys that are not strings, and perResource
+	// evaluates the lookup once per resource rather than once per record.
+	// Both are set only by the flat shape, to keep its behavior.
+	stringKeyOnly bool
+	perResource   bool
+}
+
+// AttributeMapping defines where to write a lookup result.
+type AttributeMapping struct {
+	// Source is the field name in the lookup result for map results.
+	// Leave empty for 1:1 scalar lookups.
+	// Optional.
+	Source string `mapstructure:"source"`
+
+	// Destination is the attribute key to write the result to.
+	// Required.
+	Destination string `mapstructure:"destination"`
+
+	// Default is the value to use when the lookup returns no result.
+	// If not set and the lookup fails, no attribute is written.
+	// Optional.
+	Default string `mapstructure:"default"`
+
+	// Context overrides the parent LookupConfig context for this mapping.
+	// Valid values: "record", "resource", "body" (logs only).
+	// Default: inherits from parent LookupConfig.
+	Context ContextID `mapstructure:"context"`
+}
+
+var _ component.Config = (*Config)(nil)
+
+// Validate checks the processor configuration.
+func (cfg *Config) Validate() error {
+	resolved, err := cfg.resolve(cfg.sources)
+	if err != nil {
+		return err
+	}
+	if resolved.flat == nil {
+		if err := validateLookups(resolved.Lookups); err != nil {
+			return err
+		}
+	}
+
+	if resolved.BackgroundStart.Enabled && resolved.BackgroundStart.RetryInterval <= 0 {
+		return errors.New("background_start.retry_interval must be positive")
+	}
+
+	return nil
+}
+
+func validateLookups(lookups []LookupConfig) error {
+	if len(lookups) == 0 {
+		return errors.New("at least one lookup must be configured")
+	}
+
+	for i, lookup := range lookups {
+		if lookup.Key == "" {
+			return fmt.Errorf("lookups[%d]: key is required", i)
+		}
+		if len(lookup.ExcludeFields) > 0 && len(lookup.Attributes) > 0 {
+			return fmt.Errorf("lookups[%d]: exclude_fields applies only when attributes is empty", i)
+		}
+		for j, attr := range lookup.Attributes {
+			if attr.Destination == "" {
+				return fmt.Errorf("lookups[%d].attributes[%d]: destination is required", i, j)
+			}
 		}
 	}
 
 	return nil
 }
 
-// setCacheKeys returns the cache keys this configuration explicitly set, in a
-// stable order suitable for a log message.
-func (cfg Config) setCacheKeys() []string {
-	var set []string
-	for _, key := range cacheKeys {
-		if cfg.cacheKeysSet[key] {
-			set = append(set, key)
-		}
+// GetContext returns the context for this lookup, defaulting to ContextRecord.
+func (l *LookupConfig) GetContext() ContextID {
+	if l.Context == "" {
+		return ContextRecord
 	}
-	return set
+	return l.Context
 }
 
-// APIConfig is the configuration for API-based lookups.
-//
-// Timeout bounds a single HTTP request attempt. LookupTimeout bounds the full
-// Lookup including retries — without it, a chain of retried slow requests can
-// exceed Timeout*MaxRetries before failing. MaxRetries/InitialDelay/RetryMultiplier
-// govern the exponential backoff schedule between attempts.
-type APIConfig struct {
-	URL             string            `mapstructure:"url"`
-	Method          string            `mapstructure:"method"`
-	Headers         map[string]string `mapstructure:"headers"`
-	Timeout         time.Duration     `mapstructure:"timeout"`
-	LookupTimeout   time.Duration     `mapstructure:"lookup_timeout"`
-	MaxRetries      int               `mapstructure:"max_retries"`
-	InitialDelay    time.Duration     `mapstructure:"initial_delay"`
-	RetryMultiplier int               `mapstructure:"retry_multiplier"`
-	ResponseMapping map[string]string `mapstructure:"response_mapping"`
-}
-
-// RedisConfig is the configuration for Redis-based lookups.
-//
-// DialTimeout bounds the initial TCP/TLS dial; LookupTimeout bounds each call
-// against a connected server. Both have defaults applied by the source if left
-// unset.
-type RedisConfig struct {
-	Address       string        `mapstructure:"address"`
-	Username      string        `mapstructure:"username"`
-	Password      string        `mapstructure:"password"`
-	DB            int           `mapstructure:"db"`
-	TLS           bool          `mapstructure:"tls"`
-	KeyPrefix     string        `mapstructure:"key_prefix"`
-	DialTimeout   time.Duration `mapstructure:"dial_timeout"`
-	LookupTimeout time.Duration `mapstructure:"lookup_timeout"`
-}
-
-// Validate validates the processor configuration.
-func (cfg Config) Validate() error {
-	if cfg.Context == "" {
-		return errMissingContext
+// GetContext returns the context for this mapping, falling back to the parent context.
+func (m *AttributeMapping) GetContext(parent ContextID) ContextID {
+	if m.Context == "" {
+		return parent
 	}
-	if cfg.Field == "" {
-		return errMissingField
-	}
-	if cfg.ReloadInterval < 0 {
-		return errNegativeInterval
-	}
-
-	switch cfg.Context {
-	case bodyContext, attributesContext, resourceContext:
-	default:
-		return errInvalidContext
-	}
-
-	sourceCount := 0
-	if cfg.CSV != "" {
-		sourceCount++
-	}
-	if cfg.JSON != "" {
-		sourceCount++
-	}
-	if cfg.Redis != nil {
-		sourceCount++
-	}
-	if cfg.API != nil {
-		sourceCount++
-	}
-	if cfg.PuppetDB != nil {
-		sourceCount++
-	}
-
-	if sourceCount == 0 {
-		return errMissingSource
-	}
-	if sourceCount > 1 {
-		return errMultipleSources
-	}
-
-	if cfg.SourceType != "" {
-		switch cfg.SourceType {
-		case sourceTypeCSV:
-			if cfg.CSV == "" {
-				return errSourceTypeMismatch
-			}
-		case sourceTypeJSON:
-			if cfg.JSON == "" {
-				return errSourceTypeMismatch
-			}
-		case sourceTypeRedis:
-			if cfg.Redis == nil {
-				return errSourceTypeMismatch
-			}
-		case sourceTypeAPI:
-			if cfg.API == nil {
-				return errSourceTypeMismatch
-			}
-		case sourceTypePuppetDB:
-			if cfg.PuppetDB == nil {
-				return errSourceTypeMismatch
-			}
-		default:
-			return errInvalidSourceType
-		}
-	}
-
-	if cfg.CacheMaxEntries < 0 {
-		return errNegativeCacheMax
-	}
-
-	if cfg.Redis != nil && cfg.Redis.Address == "" {
-		return errMissingRedisAddr
-	}
-	if cfg.API != nil && cfg.API.URL == "" {
-		return errMissingAPIURL
-	}
-	if cfg.PuppetDB != nil {
-		return cfg.PuppetDB.validate()
-	}
-
-	return nil
+	return m.Context
 }
