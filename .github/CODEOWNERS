@@ -4,3 +4,4 @@
 /pkg/dt-protocols/ @dynatrace/rd-sg-team-openpipeline-chimera @dynatrace/team-dynatrace-bindplane-maintainers
 /receiver/dtedgeprocessingreceiver/ @dynatrace/rd-sg-team-openpipeline-chimera @dynatrace/team-dynatrace-bindplane-maintainers
 /exporter/dtedgeprocessingexporter/ @dynatrace/rd-sg-team-openpipeline-chimera @dynatrace/team-dynatrace-bindplane-maintainers
+/internal/dtedgeprocessinge2e/ @dynatrace/rd-sg-team-openpipeline-chimera @dynatrace/team-dynatrace-bindplane-maintainers

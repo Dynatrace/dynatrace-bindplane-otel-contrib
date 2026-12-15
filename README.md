@@ -15,6 +15,7 @@ internal/           Shared internal packages
   aws/              AWS utilities (S3/SQS client, backoff, event types)
   azureblob/        Azure Blob Storage client interfaces
   blobconsume/      Checkpoint mechanism for blob-consuming receivers
+  dtedgeprocessinge2e/ End-to-end tests and BIRB generator for the dt_edge_processing components
   exporterutils/    Utility functions for exporters
   measurements/     Throughput measurement management
   storageclient/    Data storage interfaces and implementations
