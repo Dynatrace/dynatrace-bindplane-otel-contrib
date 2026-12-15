@@ -60,13 +60,15 @@ trailer by default; please disable or strip it before committing.
 - `make check-mod-paths` — Verify all go.mod module paths match directory structure
 
 ### Building the Collector Locally
-- `make build-collector` — Build a replica of DBDOT against the local contrib working tree (no collector checkout needed)
-  - The replica's ocb manifest is `internal/dbdot/manifest.yaml`, a copy of the collector repo's manifest (see `internal/dbdot/README.md`).
-  - Contrib components have `path:` entries and other contrib modules have local `replaces`, so every contrib module builds from the working tree; `_build-setup` fails if one doesn't.
-  - The binary uses the opamp connection extension's `main.go` and the collector's ldflags, like the collector's `make agent`.
+- `make build-collector` — Build the basic collector: every contrib component and nothing else, from the local working tree. This is what the CI build check builds.
+  - `scripts/gen-basic-manifest.sh` generates its ocb manifest (`build/basic-manifest.yaml`) from each component's `metadata.yaml` (`status.class`); new components are included automatically.
   - `make build-linux` / `build-darwin` / `build-windows` build for that GOOS; `GOOS`/`GOARCH` are honored.
+  - Every contrib module must build from the working tree; `_check-local-contrib` fails the build otherwise.
+- `make build-dbdot` — Build a DBDOT replica for local testing against Bindplane (not built in CI; needs access to private Dynatrace modules)
+  - The replica's ocb manifest is `internal/dbdot/manifest.yaml`, a copy of the collector repo's manifest with contrib `path:` entries and local `replaces` (see `internal/dbdot/README.md`).
+  - The binary uses the opamp connection extension's `main.go` and the collector's ldflags, like the collector's `make agent`.
   - When the collector repo's manifest gains or drops components or fork/pin replaces, mirror the change in `internal/dbdot/manifest.yaml`.
-  - `./scripts/check-dbdot-drift.sh` compares the replica with the collector's manifest on `main`; the `DBDOT Manifest Drift` workflow runs it on every PR.
+  - `./scripts/check-dbdot-drift.sh` compares the replica with the collector's manifest on `main`; the `DBDOT Manifest Drift` workflow runs it on every PR, and `make build-dbdot` runs it as a warning.
 
 ### Release
 - `make release version=vX.X.X` — Tag root + all submodules and push

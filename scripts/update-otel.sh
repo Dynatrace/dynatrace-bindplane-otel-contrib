@@ -107,7 +107,7 @@ if [ -z "$CONTRIB_STABLE_TARGET_VERSION" ]; then
     exit 1
 fi
 
-# Bump OTel versions in the DBDOT replica manifest used by the build check.
+# Bump OTel versions in the DBDOT replica manifest (make build-dbdot).
 # Only entries on the current OTel minor (and stable v1 modules) are bumped, so
 # deliberate pins to older versions are left alone. Fork redirects in the
 # manifest's replaces section and non-OTel components must be updated by hand.

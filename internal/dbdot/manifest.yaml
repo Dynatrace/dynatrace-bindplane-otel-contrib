@@ -1,4 +1,5 @@
-# Replica of the DBDOT ocb manifest, used to build-check contrib components.
+# Replica of the DBDOT ocb manifest, for building DBDOT with local contrib
+# changes (`make build-dbdot`). Not built in CI; see README.md here.
 #
 # Source of truth: manifests/dynatrace-bindplane-otel-collector/manifest.yaml in
 # https://github.com/Dynatrace/dynatrace-bindplane-otel-collector

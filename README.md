@@ -130,9 +130,12 @@ make test
 # Run all CI checks (format, license, lint, gosec, test)
 make ci-checks
 
-# Build a DBDOT replica against your local contrib changes
-# (see "Building the Collector Locally" below)
+# Build a collector with every contrib component (what CI builds)
 make build-collector
+
+# Build a DBDOT replica with your local contrib changes
+# (see "Building the Collector Locally" below)
+make build-dbdot
 
 # Lint
 make lint
@@ -146,9 +149,10 @@ make tidy
 
 ### Building the Collector Locally
 
-`make build-collector` builds a replica of the DBDOT collector from this working tree; no collector checkout is needed. The binary lands in `build/collector_<os>_<arch>`.
+Both builds are [ocb](https://opentelemetry.io/docs/collector/custom-collector/)-driven and build every contrib module from your working tree; no collector checkout is needed.
 
-The build is [ocb](https://opentelemetry.io/docs/collector/custom-collector/)-driven. [`internal/dbdot/manifest.yaml`](internal/dbdot/manifest.yaml) is a copy of the collector repo's manifest; its `path:` entries and local `replaces` build every contrib module from your working tree, and the binary uses the same opamp connection extension entry point as DBDOT. See [`internal/dbdot/README.md`](internal/dbdot/README.md) for how the replica is kept in sync.
+- **Basic collector** (`make build-collector`, plus `build-linux`, `build-darwin`, `build-windows` and per-arch targets): every contrib component and nothing else. `scripts/gen-basic-manifest.sh` generates its manifest from each component's `metadata.yaml`, so new components are included automatically. This is what the CI build check builds. Binaries land in `build/collector_<os>_<arch>`.
+- **DBDOT replica** (`make build-dbdot`): [`internal/dbdot/manifest.yaml`](internal/dbdot/manifest.yaml) is a copy of the collector repo's manifest, built with DBDOT's entry point and linker flags, so you can test component changes in a real DBDOT build against Bindplane. It isn't built in CI and needs access to private Dynatrace modules. The binary lands in `build/dbdot_<os>_<arch>`. See [`internal/dbdot/README.md`](internal/dbdot/README.md).
 
 ## License
 
