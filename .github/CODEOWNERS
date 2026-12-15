@@ -2,3 +2,4 @@
 
 # Dynatrace edge processing components
 /pkg/dt-protocols/ @dynatrace/rd-sg-team-openpipeline-chimera @dynatrace/team-dynatrace-bindplane-maintainers
+/receiver/dtedgeprocessingreceiver/ @dynatrace/rd-sg-team-openpipeline-chimera @dynatrace/team-dynatrace-bindplane-maintainers
