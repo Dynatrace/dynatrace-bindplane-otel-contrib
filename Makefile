@@ -363,6 +363,8 @@ gosec:
 			./receiver/gcspubsubeventreceiver) EXCLUDES="-exclude-dir=internal/metadata" ;; \
 			./receiver/pcapreceiver) EXCLUDES="-exclude-dir=internal/metadata" ;; \
 			./extension/opampgateway) EXCLUDES="-exclude-dir=internal/metadata" ;; \
+			./exporter/dtedgeprocessingexporter) EXCLUDES="-exclude-dir=internal/metadata" ;; \
+			./receiver/dtedgeprocessingreceiver) EXCLUDES="-exclude-dir=internal/metadata" ;; \
 		esac; \
 		(cd "$$dir" && \
 			echo "running gosec in $$dir" && \
@@ -497,3 +499,21 @@ release:
 generate:
 	$(MAKE) for-all CMD="go generate ./..."
 	$(MAKE) fmt
+
+# --- dt_edge_processing receiver/exporter -----------------------------------
+# Local tooling for receiver/dtedgeprocessingreceiver and
+# exporter/dtedgeprocessingexporter. birbgen runs from the e2e module, so
+# relative -o paths resolve there; use $(CURDIR)/... for repo-root paths.
+
+BIRBGEN_DIR := ./internal/dtedgeprocessinge2e
+BIRBGEN_URL ?= http://localhost:4328/v1/birb
+
+# Generate a synthetic BIRB, e.g. make birbgen BIRBGEN_ARGS='-type metrics -records 50 -o $(CURDIR)/metrics.birb'
+.PHONY: birbgen
+birbgen:
+	cd $(BIRBGEN_DIR) && go run ./cmd/birbgen $(BIRBGEN_ARGS)
+
+# POST a generated BIRB to a running receiver at BIRBGEN_URL; add -interval 1s to BIRBGEN_ARGS to keep sending
+.PHONY: birbgen-send
+birbgen-send:
+	cd $(BIRBGEN_DIR) && go run ./cmd/birbgen -send $(BIRBGEN_URL) $(BIRBGEN_ARGS)

@@ -15,6 +15,7 @@ internal/           Shared internal packages
   aws/              AWS utilities (S3/SQS client, backoff, event types)
   azureblob/        Azure Blob Storage client interfaces
   blobconsume/      Checkpoint mechanism for blob-consuming receivers
+  dtedgeprocessinge2e/ End-to-end tests and BIRB generator for the dt_edge_processing components
   exporterutils/    Utility functions for exporters
   measurements/     Throughput measurement management
   storageclient/    Data storage interfaces and implementations
@@ -22,6 +23,7 @@ internal/           Shared internal packages
   tools/            Build tools and development dependencies
 pkg/                Public utility packages
   counter/          Telemetry counting grouped by resource and attributes
+  dt-protocols/     Dynatrace ingest wire formats: BIRB transport, NobeX encoding, environment IDs
   expr/             Expression evaluation against OTEL data structures
   osinfo/           OS information retrieval
   snapshot/         Snapshot collection and filtering
@@ -39,6 +41,7 @@ pkg/                Public utility packages
 | [azureblobpollingreceiver](receiver/azureblobpollingreceiver) | Continuously polls Azure Blob Storage at configurable intervals for new data |
 | [azureblobrehydrationreceiver](receiver/azureblobrehydrationreceiver) | Rehydrates OTLP data from Azure Blob Storage that was stored using the Azure Blob exporter |
 | [bindplaneauditlogs](receiver/bindplaneauditlogs) | Collects audit logs from a Bindplane instance via API |
+| [dtedgeprocessingreceiver](receiver/dtedgeprocessingreceiver) | Receives BIRB bulks from Dynatrace edge processing and converts them to logs and metrics *(alpha)* |
 | [gcspubsubeventreceiver](receiver/gcspubsubeventreceiver) | Consumes GCS event notifications via Google Cloud Pub/Sub and emits object contents as log records |
 | [googlecloudstoragerehydrationreceiver](receiver/googlecloudstoragerehydrationreceiver) | Rehydrates OTLP data from Google Cloud Storage that was stored using the GCS exporter |
 | [httpreceiver](receiver/httpreceiver) | Collects logs from services via HTTP |
@@ -83,6 +86,7 @@ pkg/                Public utility packages
 | [azureloganalyticsexporter](exporter/azureloganalyticsexporter) | Exports logs to Azure Log Analytics via the Log Analytics Ingestion API |
 | [chronicleexporter](exporter/chronicleexporter) | Sends logs to Chronicle using the v2 ingestion API |
 | [chronicleforwarderexporter](exporter/chronicleforwarderexporter) | Forwards logs to a Chronicle Forwarder endpoint using Syslog or file-based methods |
+| [dtedgeprocessingexporter](exporter/dtedgeprocessingexporter) | Exports logs and metrics to Dynatrace as BIRB bulks for edge processing *(alpha)* |
 | [exabeamexporter](exporter/exabeamexporter) | Exports logs to an Exabeam Cloud Collector's GCS bucket in the file format Exabeam ingests *(alpha)* |
 | [googlecloudexporter](exporter/googlecloudexporter) | Sends metrics, traces, and logs to Google Cloud Monitoring |
 | [googlecloudstorageexporter](exporter/googlecloudstorageexporter) | Exports logs, metrics, and traces to Google Cloud Storage in OTLP JSON format |
