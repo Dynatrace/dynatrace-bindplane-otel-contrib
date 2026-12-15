@@ -41,23 +41,13 @@ make build-dbdot
 or permanently with
 `git config --global url."git@github.com:Dynatrace/".insteadOf "https://github.com/Dynatrace/"`.
 
-## How contrib modules are built from this tree
-
-- Each contrib component has a `path:` next to its `gomod:` entry. The path is
-  relative to the repo root, where make runs ocb.
-- Contrib modules that aren't components (`pkg/*`, `internal/*`, etc.) have a
-  `replaces` entry pointing at `../../<module>`, relative to `build/dbdot`.
-
-ocb writes each `path:` as a replace for the **listed version only**. If another
-module requires a newer contrib version, Go uses the published module instead of
-your local code. `make build-dbdot` checks for this after generating and fails,
-listing any contrib module that isn't built from this tree. When that happens,
-raise the contrib versions in the manifest to the latest release, or add the
-missing module to `replaces`.
-
 ## Differences from the collector manifest
 
-- The `path:` lines and contrib `replaces` described above.
+- Each contrib component has a `path:` entry, and other contrib modules
+  (`pkg/*`, `internal/*`) have local `replaces`, so they build from this tree.
+- `dtedgeprocessingexporter` and `dtedgeprocessingreceiver` come from this repo
+  rather than the private `dt-otelcol-edge-processing-components` modules, until
+  the collector manifest switches to the contrib versions.
 - The collector's local-path replaces for `opampconnectionextension` and
   `pkg/report` are dropped, so their published versions are used.
 - `dist.module` and `dist.output_path` point at `build/dbdot` in this repo.

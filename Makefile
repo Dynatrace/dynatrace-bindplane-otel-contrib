@@ -71,14 +71,13 @@ BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 # 'embed_library' used by the telemetry generator receiver to use blitz (PR#3525)
 AGENT_BUILD_TAGS = embed_library
 
-# BASIC_LDFLAGS stamps version + git hash + build date into contrib's pkg/version.
-BASIC_LDFLAGS = -s -w \
-	-X github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/version.version=$(VERSION) \
-	-X github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/version.gitHash=$(GIT_HASH) \
-	-X github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/version.date=$(BUILD_DATE)
-
-# AGENT_LDFLAGS mirrors the collector Makefile: version + git hash + build date,
-# plus the DBDOT identity values for the opamp connection extension.
+# AGENT_LDFLAGS mirrors the collector Makefile's:
+#   main.*          version/gitHash/date variables in the opamp connection
+#                   extension's cmd/main/main.go (copied to build/dbdot/main.go);
+#                   `-v` and the collector's reported version read them.
+#   pkg/version.*   the same values for contrib components that read pkg/version.
+#   opamp ext pkgs  the DBDOT identity: agent name/description, package name and
+#                   stderr log file name.
 AGENT_LDFLAGS = -s -w \
 	-X main.version=$(VERSION) \
 	-X main.gitHash=$(GIT_HASH) \
@@ -250,7 +249,7 @@ _build-windows-arm64:
 
 .PHONY: _build-collector
 _build-collector:
-	cd $(BASIC_BUILD_DIR) && CGO_ENABLED=0 go build -trimpath -tags "$(AGENT_BUILD_TAGS)" -ldflags "$(BASIC_LDFLAGS)" -o $(abspath $(OUTDIR))/collector_$(GOOS)_$(GOARCH)$(EXT) .
+	cd $(BASIC_BUILD_DIR) && CGO_ENABLED=0 go build -trimpath -tags "$(AGENT_BUILD_TAGS)" -ldflags "-s -w" -o $(abspath $(OUTDIR))/collector_$(GOOS)_$(GOARCH)$(EXT) .
 
 .PHONY: clean
 clean:

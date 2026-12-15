@@ -12,6 +12,10 @@
 #     pkg/report) are dropped, so their published versions are used. Contrib
 #     modules that are not components get local-path replaces instead.
 #   - dist.module / dist.output_path point at build/dbdot in this repo.
+#   - dtedgeprocessingexporter / dtedgeprocessingreceiver come from this repo
+#     (with a pkg/dt-protocols replace) rather than the private
+#     dt-otelcol-edge-processing-components modules. Temporary, until the
+#     collector manifest switches to the contrib versions.
 #
 # ocb pins each `path:` replace to the listed version. Keep contrib versions at
 # the latest release, or a module requiring a newer one will bypass the local
@@ -125,8 +129,8 @@ exporters:
     path: ./exporter/snowflakeexporter
   - gomod: github.com/dynatrace/dynatrace-bindplane-otel-contrib/exporter/webhookexporter v1.5.0
     path: ./exporter/webhookexporter
-  # Need `GOPRIVATE=github.com/Dynatrace/*` set in order to access this component.
-  - gomod: github.com/Dynatrace/dt-otelcol-edge-processing-components/exporter/dtedgeprocessingexporter v0.166.0
+  - gomod: github.com/dynatrace/dynatrace-bindplane-otel-contrib/exporter/dtedgeprocessingexporter v1.5.0
+    path: ./exporter/dtedgeprocessingexporter
 
 processors:
   - gomod: go.opentelemetry.io/collector/processor/batchprocessor v0.166.0
@@ -314,8 +318,8 @@ receivers:
     path: ./receiver/telemetrygeneratorreceiver
   - gomod: github.com/dynatrace/dynatrace-bindplane-otel-contrib/receiver/windowseventtracereceiver v1.5.0
     path: ./receiver/windowseventtracereceiver
-  # Need `GOPRIVATE=github.com/Dynatrace/*` set in order to access this component.
-  - gomod: github.com/Dynatrace/dt-otelcol-edge-processing-components/receiver/dtedgeprocessingreceiver v0.166.0
+  - gomod: github.com/dynatrace/dynatrace-bindplane-otel-contrib/receiver/dtedgeprocessingreceiver v1.5.0
+    path: ./receiver/dtedgeprocessingreceiver
 
 connectors:
   - gomod: go.opentelemetry.io/collector/connector/forwardconnector v0.166.0
@@ -348,6 +352,7 @@ replaces:
   - github.com/dynatrace/dynatrace-bindplane-otel-contrib/internal/storageclient => ../../internal/storageclient
   - github.com/dynatrace/dynatrace-bindplane-otel-contrib/internal/testutils => ../../internal/testutils
   - github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/counter => ../../pkg/counter
+  - github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/dt-protocols => ../../pkg/dt-protocols
   - github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/expr => ../../pkg/expr
   - github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/measurements => ../../pkg/measurements
   - github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/osinfo => ../../pkg/osinfo
