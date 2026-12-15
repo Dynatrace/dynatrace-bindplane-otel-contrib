@@ -4,7 +4,7 @@ go 1.26.11
 
 require (
 	github.com/google/uuid v1.6.0
-	github.com/klauspost/compress v1.20.4
+	github.com/klauspost/compress v1.20.5
 	go.uber.org/zap v1.28.0
 )
 
