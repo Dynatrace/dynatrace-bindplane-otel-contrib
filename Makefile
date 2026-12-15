@@ -23,10 +23,10 @@ VERSION ?= $(if $(CURRENT_TAG),$(CURRENT_TAG),$(PREVIOUS_TAG)-SNAPSHOT-$(SNAPSHO
 -include .local.env
 export
 
-# Bypass the module proxy and checksum database for private Dynatrace modules
-# pulled in by the DBDOT replica manifest (e.g. dt-otelcol-edge-processing-components);
+# Bypass the module proxy and checksum database for private Dynatrace modules;
 # sum.golang.org cannot see private repos and fails verification with a 404.
-# Matches the collector repo's Makefile. The basic collector needs no private modules.
+# Matches the collector repo's Makefile. Neither build here currently pulls in
+# private modules.
 export GOPRIVATE ?= github.com/Dynatrace/*
 
 OUTDIR ?= build
@@ -159,8 +159,7 @@ build-collector: _build-setup
 	$(MAKE) _build-collector
 
 # Builds the DBDOT replica: the collector repo's manifest and entry point, with
-# every contrib module from this working tree. Needs read access to the private
-# Dynatrace modules in the manifest (see internal/dbdot/README.md).
+# every contrib module from this working tree (see internal/dbdot/README.md).
 .PHONY: build-dbdot
 build-dbdot: install-ocb
 	@./scripts/check-dbdot-drift.sh || echo "WARNING: $(DBDOT_MANIFEST) differs from the collector manifest (see above); building anyway."

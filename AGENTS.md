@@ -64,7 +64,7 @@ trailer by default; please disable or strip it before committing.
   - `scripts/gen-basic-manifest.sh` generates its ocb manifest (`build/basic-manifest.yaml`) from each component's `metadata.yaml` (`status.class`); new components are included automatically.
   - `make build-linux` / `build-darwin` / `build-windows` build for that GOOS; `GOOS`/`GOARCH` are honored.
   - Every contrib module must build from the working tree; `_check-local-contrib` fails the build otherwise.
-- `make build-dbdot` — Build a DBDOT replica for local testing against Bindplane (not built in CI; needs access to private Dynatrace modules)
+- `make build-dbdot` — Build a DBDOT replica for local testing against Bindplane (not built in CI)
   - The replica's ocb manifest is `internal/dbdot/manifest.yaml`, a copy of the collector repo's manifest with contrib `path:` entries and local `replaces` (see `internal/dbdot/README.md`).
   - The binary uses the opamp connection extension's `main.go` and the collector's ldflags, like the collector's `make agent`.
   - When the collector repo's manifest gains or drops components or fork/pin replaces, mirror the change in `internal/dbdot/manifest.yaml`.

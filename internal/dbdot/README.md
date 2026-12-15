@@ -23,24 +23,6 @@ connection extension's `cmd/main/main.go` as the collector's `make agent` does, 
 runs `go mod tidy`. Finally it `go build`s `build/dbdot_<os>_<arch>` with the
 collector's ldflags.
 
-### Access to private modules
-
-The manifest pulls in private Dynatrace modules (`dt-otelcol-edge-processing-components`),
-so git needs read access to those repos. The Makefile sets
-`GOPRIVATE=github.com/Dynatrace/*`, so Go fetches them with git directly. If you
-use SSH keys for GitHub rather than HTTPS credentials, route those fetches through
-SSH, either for one build:
-
-```bash
-GIT_CONFIG_COUNT=1 \
-GIT_CONFIG_KEY_0='url.git@github.com:Dynatrace/.insteadOf' \
-GIT_CONFIG_VALUE_0='https://github.com/Dynatrace/' \
-make build-dbdot
-```
-
-or permanently with
-`git config --global url."git@github.com:Dynatrace/".insteadOf "https://github.com/Dynatrace/"`.
-
 ## Differences from the collector manifest
 
 - Each contrib component has a `path:` entry, and other contrib modules
@@ -60,8 +42,7 @@ match the collector manifest.
 - **OTel bumps:** `make update-otel` bumps every OTel component on the current
   minor version, the stable `v1` modules, and `OCB_VERSION`. Entries deliberately
   pinned to an older minor (such as `jmxreceiver`) are left alone. Update the
-  fork redirects in `replaces`, the private Dynatrace components and
-  `opampconnectionextension` by hand.
+  fork redirects in `replaces` and `opampconnectionextension` by hand.
 - **Component or pin changes in the collector:** when the collector manifest
   adds or drops a component or changes a `replaces` entry, make the same change
   here. Then update the collector commit noted at the top of `manifest.yaml`.

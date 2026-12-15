@@ -152,7 +152,7 @@ make tidy
 Both builds are [ocb](https://opentelemetry.io/docs/collector/custom-collector/)-driven and build every contrib module from your working tree; no collector checkout is needed.
 
 - **Basic collector** (`make build-collector`, plus `build-linux`, `build-darwin`, `build-windows` and per-arch targets): every contrib component and nothing else. `scripts/gen-basic-manifest.sh` generates its manifest from each component's `metadata.yaml`, so new components are included automatically. This is what the CI build check builds. Binaries land in `build/collector_<os>_<arch>`.
-- **DBDOT replica** (`make build-dbdot`): [`internal/dbdot/manifest.yaml`](internal/dbdot/manifest.yaml) is a copy of the collector repo's manifest, built with DBDOT's entry point and linker flags, so you can test component changes in a real DBDOT build against Bindplane. It isn't built in CI and needs access to private Dynatrace modules. The binary lands in `build/dbdot_<os>_<arch>`. See [`internal/dbdot/README.md`](internal/dbdot/README.md).
+- **DBDOT replica** (`make build-dbdot`): [`internal/dbdot/manifest.yaml`](internal/dbdot/manifest.yaml) is a copy of the collector repo's manifest, built with DBDOT's entry point and linker flags, so you can test component changes in a real DBDOT build against Bindplane. It isn't built in CI. The binary lands in `build/dbdot_<os>_<arch>`. See [`internal/dbdot/README.md`](internal/dbdot/README.md).
 
 ## License
 
