@@ -34,7 +34,7 @@ OUTDIR ?= build
 EXT = $(if $(filter windows,$(GOOS)),.exe,)
 
 #OCB binary info
-OCB_VERSION ?= v0.166.0
+OCB_VERSION ?= v0.167.0
 OCB ?= $(shell command -v $${OCB:-builder} 2>/dev/null || echo $${GOBIN:-$$HOME/go/bin}/builder)
 
 CONTRIB_MODULE_PREFIX := github.com/dynatrace/dynatrace-bindplane-otel-contrib/
