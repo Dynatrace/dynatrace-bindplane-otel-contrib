@@ -130,9 +130,12 @@ make test
 # Run all CI checks (format, license, lint, gosec, test)
 make ci-checks
 
-# Build the collector against your local contrib changes (requires a local
-# collector checkout; see "Local Development with Collector" below)
+# Build a collector with every contrib component (what CI builds)
 make build-collector
+
+# Build a DBDOT replica with your local contrib changes
+# (see "Building the Collector Locally" below)
+make build-dbdot
 
 # Lint
 make lint
@@ -144,17 +147,12 @@ make fmt
 make tidy
 ```
 
-### Local Development with Collector
+### Building the Collector Locally
 
-Create a `.local.env` file to configure the path to your local collector repo:
+Both builds are [ocb](https://opentelemetry.io/docs/collector/custom-collector/)-driven and build every contrib module from your working tree; no collector checkout is needed.
 
-```bash
-COLLECTOR_PATH=../dynatrace-bindplane-otel-collector
-```
-
-Then run `make build-collector` to build the collector with your local contrib changes.
-
-The collector build is [ocb](https://opentelemetry.io/docs/collector/custom-collector/)-driven and lives in the collector repo: its `manifests/dynatrace-bindplane-otel-collector/manifest.yaml` pins each contrib component at a released version. `make build-collector` writes a copy of that manifest which `replace`s every contrib module with its on-disk path.
+- **Basic collector** (`make build-collector`, plus `build-linux`, `build-darwin`, `build-windows` and per-arch targets): every contrib component and nothing else. `scripts/gen-basic-manifest.sh` generates its manifest from each component's `metadata.yaml`, so new components are included automatically. This is what the CI build check builds. Binaries land in `build/collector_<os>_<arch>`.
+- **DBDOT replica** (`make build-dbdot`): [`internal/dbdot/manifest.yaml`](internal/dbdot/manifest.yaml) is a copy of the collector repo's manifest, built with DBDOT's entry point and linker flags, so you can test component changes in a real DBDOT build against Bindplane. It isn't built in CI. The binary lands in `build/dbdot_<os>_<arch>`. See [`internal/dbdot/README.md`](internal/dbdot/README.md).
 
 ## License
 
