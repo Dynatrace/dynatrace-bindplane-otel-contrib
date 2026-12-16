@@ -27,9 +27,6 @@ collector's ldflags.
 
 - Each contrib component has a `path:` entry, and other contrib modules
   (`pkg/*`, `internal/*`) have local `replaces`, so they build from this tree.
-- `dtedgeprocessingexporter` and `dtedgeprocessingreceiver` come from this repo
-  rather than the private `dt-otelcol-edge-processing-components` modules, until
-  the collector manifest switches to the contrib versions.
 - The collector's local-path replaces for `opampconnectionextension` and
   `pkg/report` are dropped, so their published versions are used.
 - `dist.module` and `dist.output_path` point at `build/dbdot` in this repo.
