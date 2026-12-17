@@ -72,6 +72,20 @@ type PollingCheckPoint struct {
 	// guards against a replaced blob resuming at a stale offset. Entries are
 	// pruned once a blob ages out of the revisit horizon.
 	Progress map[string]BlobProgress `json:"progress"`
+
+	// JournalEpoch names the per-blob journal entries written since this checkpoint was saved;
+	// they are newer than Progress and replayed over it on load.
+	JournalEpoch uint64 `json:"journal_epoch,omitempty"`
+
+	// StaleJournalEpochs lists retired epochs whose entries are purged after the next save.
+	StaleJournalEpochs []StaleJournalEpoch `json:"stale_journal_epochs,omitempty"`
+}
+
+// StaleJournalEpoch is a retired journal epoch awaiting purge.
+type StaleJournalEpoch struct {
+	Epoch uint64 `json:"epoch"`
+	// Seq is how many entry numbers the epoch is known to have used; 0 when unknown.
+	Seq uint64 `json:"seq,omitempty"`
 }
 
 // PollingCheckPoint implements the StorageData interface
@@ -105,6 +119,11 @@ func (c *PollingCheckPoint) UpdateProgress(blobName string, p BlobProgress) {
 		c.Progress = make(map[string]BlobProgress)
 	}
 	c.Progress[blobName] = p
+}
+
+// RemoveProgress drops the named blob's entry.
+func (c *PollingCheckPoint) RemoveProgress(blobName string) {
+	delete(c.Progress, blobName)
 }
 
 // AgedOutProgress removes entries whose LastModified is before cutoff (aged out of the revisit

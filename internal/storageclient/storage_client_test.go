@@ -22,6 +22,7 @@ import (
 	"github.com/open-telemetry/opentelemetry-collector-contrib/extension/storage/filestorage"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/extension"
+	xstorage "go.opentelemetry.io/collector/extension/xextension/storage"
 	"go.opentelemetry.io/collector/pipeline"
 
 	"github.com/stretchr/testify/require"
@@ -51,6 +52,46 @@ func TestNopStorage(t *testing.T) {
 	checkpoint := &TestStorageData{}
 	require.NoError(t, storage.LoadStorageData(context.Background(), "key", checkpoint))
 	require.Equal(t, &TestStorageData{}, checkpoint)
+}
+
+func TestExtensionStorageBatch(t *testing.T) {
+	factory := filestorage.NewFactory()
+	cfg := factory.CreateDefaultConfig().(*filestorage.Config)
+	cfg.Directory = t.TempDir()
+	id := component.NewIDWithName(component.MustNewType("file_storage"), "file_extension")
+	ext, err := factory.Create(context.Background(), extension.Settings{ID: id}, cfg)
+	require.NoError(t, err)
+	require.NoError(t, ext.Start(context.Background(), &testHost{}))
+	defer ext.Shutdown(context.Background())
+
+	host := &testHost{components: map[component.ID]component.Component{id: ext}}
+	thisID := component.NewIDWithName(component.MustNewType("storage_client"), "batch")
+	client, err := NewStorageClient(context.Background(), host, component.KindReceiver, id, thisID, pipeline.SignalLogs)
+	require.NoError(t, err)
+	defer client.Close(context.Background())
+
+	ctx := context.Background()
+	require.NoError(t, client.SaveStorageData(ctx, "old", &TestStorageData{Data: "old"}))
+
+	b, ok := client.(Batcher)
+	require.True(t, ok, "the extension-backed client supports batches")
+	newData, err := (&TestStorageData{Data: "new"}).Marshal()
+	require.NoError(t, err)
+	require.NoError(t, b.Batch(ctx, xstorage.SetOperation("new", newData), xstorage.DeleteOperation("old")))
+
+	got := &TestStorageData{}
+	require.NoError(t, client.LoadStorageData(ctx, "new", got))
+	require.Equal(t, "new", got.Data, "the batch's set was applied")
+	got = &TestStorageData{}
+	require.NoError(t, client.LoadStorageData(ctx, "old", got))
+	require.Equal(t, &TestStorageData{}, got, "the batch's delete was applied")
+
+	raw, err := b.Get(ctx, "new")
+	require.NoError(t, err)
+	require.Equal(t, newData, raw, "Get returns the raw stored bytes")
+	raw, err = b.Get(ctx, "old")
+	require.NoError(t, err)
+	require.Empty(t, raw, "an absent key reads as empty")
 }
 
 func TestExtensionStorage(t *testing.T) {

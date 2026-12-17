@@ -33,6 +33,7 @@ import (
 	"github.com/dynatrace/dynatrace-bindplane-otel-contrib/receiver/azureblobpollingreceiver/internal/metadata"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer"
+	"go.opentelemetry.io/collector/extension/xextension/storage"
 	"go.opentelemetry.io/collector/pipeline"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -92,6 +93,12 @@ type pollingReceiver struct {
 	recordAttrs     metric.MeasurementOption
 	checkpoint      *PollingCheckPoint
 	checkpointStore storageclient.StorageClient
+	// journal persists per-blob progress between checkpoint saves. Set in Start; nil means none.
+	journal *progressJournal
+	// journalCloseGrace, when a test sets it, replaces defaultJournalCloseGrace.
+	journalCloseGrace time.Duration
+	// finalizing holds the aged entries finalizeAgedBlobs is working on, so the journal keeps them. Guarded by mut.
+	finalizing map[string]BlobProgress
 
 	pollInterval    time.Duration
 	initialLookback time.Duration
@@ -260,7 +267,17 @@ func (r *pollingReceiver) Start(ctx context.Context, host component.Host) error 
 		r.logger.Warn("Error loading checkpoint, starting fresh", zap.Error(err))
 		checkpoint = NewPollingCheckpoint()
 	}
+	// Only incremental formats keep per-blob progress; openJournal and retireJournal both no-op on a store that can't batch.
+	if r.isIncrementalFormat() {
+		r.journal = r.openJournal(ctx, checkpoint, err == nil)
+	}
+	if r.journal == nil && err == nil {
+		r.retireJournal(ctx, checkpoint)
+	}
 	r.checkpoint = checkpoint
+	if r.journal != nil {
+		r.journal.start()
+	}
 
 	cancelCtx, cancel := context.WithCancel(context.Background())
 	r.cancelFunc = cancel
@@ -273,6 +290,9 @@ func (r *pollingReceiver) Start(ctx context.Context, host component.Host) error 
 	}()
 	return nil
 }
+
+// defaultJournalCloseGrace bounds the wait for the journal writer's final flush after Shutdown times out.
+const defaultJournalCloseGrace = time.Second
 
 // Shutdown shuts down the polling receiver
 func (r *pollingReceiver) Shutdown(ctx context.Context) error {
@@ -289,32 +309,65 @@ func (r *pollingReceiver) Shutdown(ctx context.Context) error {
 	shutdownCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	// Join the poll loop before touching the store, so its final checkpoint save can't race
-	// the Close below. pollDone is nil if Start was never called.
+	// Join the poll loop and the per-blob goroutines before the final save and Close, so neither races
+	// them. On a timeout the final save and Close are skipped (the !joined return), but the journal writer is still stopped;
+	// its drain keeps queued progress for the next start to replay. pollDone is nil if Start was never called.
+	var errs error
+	joined := true
 	if r.pollDone != nil {
 		select {
 		case <-r.pollDone:
 		case <-shutdownCtx.Done():
-			return fmt.Errorf("shutdown timeout waiting for poll loop: %w", shutdownCtx.Err())
+			errs = fmt.Errorf("shutdown timeout waiting for poll loop: %w", shutdownCtx.Err())
+			joined = false
 		}
 	}
 
-	// Wait for any in-progress per-blob operations to finish.
-	done := make(chan struct{})
-	go func() {
-		r.wg.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-	case <-shutdownCtx.Done():
-		return fmt.Errorf("shutdown timeout: %w", shutdownCtx.Err())
+	if joined {
+		done := make(chan struct{})
+		go func() {
+			r.wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-shutdownCtx.Done():
+			errs = fmt.Errorf("shutdown timeout: %w", shutdownCtx.Err())
+			joined = false
+		}
 	}
 
-	var errs error
-	if err := r.makeCheckpoint(shutdownCtx); err != nil {
+	// Stop the journal writer, so the final save folds everything it wrote.
+	if r.journal != nil {
+		closeCtx := shutdownCtx
+		if shutdownCtx.Err() != nil {
+			// Already timed out: give the final flush a short grace, so a slow writer finishes before the
+			// store can close, and the journal is blamed only if it is stuck.
+			grace := defaultJournalCloseGrace
+			if r.journalCloseGrace > 0 {
+				grace = r.journalCloseGrace
+			}
+			var closeCancel context.CancelFunc
+			closeCtx, closeCancel = context.WithTimeout(context.WithoutCancel(ctx), grace)
+			defer closeCancel()
+		}
+		if err := r.journal.close(closeCtx); err != nil {
+			errs = errors.Join(errs, fmt.Errorf("shutdown timeout waiting for blob progress journal: %w", err))
+			joined = false
+		}
+	}
+
+	// Leave the store open on a timeout: a stuck goroutine may still reach it, and pebble panics on use after Close.
+	if !joined {
+		return errs
+	}
+	if r.checkpointUnreadable() {
+		// Only a poll-end save may overwrite a checkpoint that failed to load.
+		r.logger.Warn("Not saving the checkpoint at shutdown: it failed to load and no poll has completed since")
+	} else if err := r.makeCheckpoint(shutdownCtx); err != nil {
 		errs = errors.Join(errs, fmt.Errorf("error while saving checkpoint: %w", err))
+	} else {
+		r.settleJournal(shutdownCtx)
 	}
 
 	r.mut.Lock()
@@ -635,6 +688,9 @@ func (r *pollingReceiver) processBlobsLoop(ctx context.Context, doneChan chan st
 			return
 		case err := <-errChan:
 			r.logger.Error("Error during poll", zap.Error(err))
+			if ctx.Err() == nil { // a cancelled poll is Shutdown's, whose save folds
+				r.foldJournal(ctx)
+			}
 			return
 		case br, ok := <-blobChan:
 			// Production never closes blobChan (pullBlobs closes only doneChan). A plain return is the
@@ -739,7 +795,16 @@ func (r *pollingReceiver) shouldParseBlob(blob *azureblob.BlobInfo, blobTime tim
 		}
 		return !blob.LastModified.Equal(prog.LastModified)
 	}
+	r.mut.Lock()
+	defer r.mut.Unlock()
 	return r.checkpoint.ShouldParse(blobTime, blob.Name)
+}
+
+// lastTs returns the name/time watermark, read under the mutex like the rest of the checkpoint.
+func (r *pollingReceiver) lastTs() time.Time {
+	r.mut.Lock()
+	defer r.mut.Unlock()
+	return r.checkpoint.LastTs
 }
 
 // shouldProcessBlob decides whether a blob is in range and unprocessed. The third return,
@@ -758,7 +823,7 @@ func (r *pollingReceiver) shouldProcessBlob(blob *azureblob.BlobInfo, startingTi
 		if !shouldParse {
 			r.logger.Debug("Skipping blob, already processed (checkpoint)",
 				zap.String("blob", blob.Name),
-				zap.Time("last_ts", r.checkpoint.LastTs))
+				zap.Time("last_ts", r.lastTs()))
 		} else if !inRange {
 			r.logger.Debug("Skipping blob, outside time range",
 				zap.String("blob", blob.Name),
@@ -790,7 +855,7 @@ func (r *pollingReceiver) shouldProcessBlob(blob *azureblob.BlobInfo, startingTi
 		if !shouldParse {
 			r.logger.Debug("Skipping blob, already processed (checkpoint)",
 				zap.String("blob", blob.Name),
-				zap.Time("last_ts", r.checkpoint.LastTs))
+				zap.Time("last_ts", r.lastTs()))
 		} else if !inRange {
 			r.logger.Debug("Skipping blob, outside time range",
 				zap.String("blob", blob.Name),
@@ -816,7 +881,7 @@ func (r *pollingReceiver) shouldProcessBlob(blob *azureblob.BlobInfo, startingTi
 	if !shouldParse {
 		r.logger.Debug("Skipping blob, already processed (checkpoint)",
 			zap.String("blob", blob.Name),
-			zap.Time("last_ts", r.checkpoint.LastTs))
+			zap.Time("last_ts", r.lastTs()))
 	} else if !inRange {
 		r.logger.Debug("Skipping blob, outside time range",
 			zap.String("blob", blob.Name),
@@ -1001,6 +1066,131 @@ func (r *pollingReceiver) saveProgress(name string, prog BlobProgress) {
 	r.mut.Lock()
 	r.checkpoint.UpdateProgress(name, prog)
 	r.mut.Unlock()
+	r.journalProgress(name)
+}
+
+// openJournal returns the per-blob progress journal, or nil if the store can't batch. A loaded cp's epoch
+// is replayed into cp and continued. Otherwise it starts a new epoch and saves cp naming it, so that after
+// a crash the next start can find the epoch's entries. An unreadable cp is not saved until a poll ends.
+// Once the epoch is saved, it purges cp's stale epochs.
+func (r *pollingReceiver) openJournal(ctx context.Context, cp *PollingCheckPoint, loaded bool) *progressJournal {
+	b, ok := r.checkpointStore.(storageclient.Batcher)
+	if !ok {
+		return nil
+	}
+	j := newProgressJournal(b, r.checkpointKey(), r.logger, r.currentProgress, r.foldEarly)
+	j.epoch = cp.JournalEpoch
+	if loaded && j.epoch != 0 {
+		if err := j.replay(ctx, cp); err != nil {
+			// A transient Get error lands here too: the epoch is purged and its blobs re-read (at-least-once).
+			r.logger.Warn("Error replaying blob progress journal; blobs past this point may be re-read",
+				zap.Uint64("entries_applied", j.seq), zap.Error(err))
+			cp.addStaleJournalEpoch(j.epoch, 0) // never write over a partly read epoch
+		} else {
+			j.anchored = true
+			if j.seq > 0 {
+				r.logger.Info("Recovered blob progress saved after the last checkpoint", zap.Uint64("entries", j.seq))
+			}
+		}
+	}
+	if !j.anchored {
+		j.epoch, j.seq = r.newJournalEpoch(journalEpochFloor(cp)), 0
+		cp.JournalEpoch = j.epoch
+		if !loaded {
+			// The unreadable checkpoint's epoch is unknown, so its entries can't be found to purge.
+			j.unreadable = true
+			return j
+		}
+		if err := r.checkpointStore.SaveStorageData(ctx, r.checkpointKey(), cp); err != nil {
+			r.logger.Warn("Error saving checkpoint; blob progress is saved from the next poll end", zap.Error(err))
+			return j
+		}
+		j.anchored = true
+	}
+	j.staleSaved = r.purgeStale(ctx, cp, j)
+	return j
+}
+
+// retireJournal purges a journal left by a run with it enabled and clears its epoch, so re-enabling
+// it can't replay entries over progress that polls since have pruned.
+func (r *pollingReceiver) retireJournal(ctx context.Context, cp *PollingCheckPoint) {
+	b, ok := r.checkpointStore.(storageclient.Batcher)
+	if !ok || (cp.JournalEpoch == 0 && len(cp.StaleJournalEpochs) == 0) {
+		return
+	}
+	cp.addStaleJournalEpoch(cp.JournalEpoch, 0)
+	cp.JournalEpoch = 0
+	// Save first, as openJournal does, so a crash before the purge leaves the epoch named stale, never current.
+	if err := r.checkpointStore.SaveStorageData(ctx, r.checkpointKey(), cp); err != nil {
+		r.logger.Warn("Error saving checkpoint after retiring the blob progress journal", zap.Error(err))
+		return
+	}
+	if r.purgeStale(ctx, cp, newPurgeJournal(b, r.checkpointKey(), r.logger)) {
+		// Drop the purged epochs from the saved list, so later starts don't probe them again.
+		if err := r.checkpointStore.SaveStorageData(ctx, r.checkpointKey(), cp); err != nil {
+			r.logger.Warn("Error saving checkpoint after purging the retired blob progress journal", zap.Error(err))
+		}
+	}
+}
+
+// purgeStale purges cp's stale epochs, keeping any that fail for the next save. It reports whether it
+// purged any, leaving the saved checkpoint naming deleted epochs.
+func (r *pollingReceiver) purgeStale(ctx context.Context, cp *PollingCheckPoint, j *progressJournal) bool {
+	before := len(cp.StaleJournalEpochs)
+	kept, err := j.purgeEpochs(ctx, cp.StaleJournalEpochs)
+	cp.StaleJournalEpochs = kept
+	if err != nil {
+		r.logger.Warn("Error purging stale blob progress journal entries; retrying after the next checkpoint save", zap.Error(err))
+	}
+	return len(kept) < before
+}
+
+// journalEpochFloor returns one past every epoch cp names.
+func journalEpochFloor(cp *PollingCheckPoint) uint64 {
+	floor := cp.JournalEpoch
+	for _, e := range cp.StaleJournalEpochs {
+		floor = max(floor, e.Epoch)
+	}
+	return floor + 1
+}
+
+// newJournalEpoch picks an epoch on open or after a failed fold: the clock in ns, or floor if higher.
+// Folds add one per epoch, so a new epoch stays above every past one unless folds outrun one per ns.
+func (r *pollingReceiver) newJournalEpoch(floor uint64) uint64 {
+	ns := r.now().UnixNano()
+	if ns <= 0 || uint64(ns) < floor { // #nosec G115 -- ns > 0
+		return floor
+	}
+	return uint64(ns) // #nosec G115 -- ns > 0
+}
+
+// currentProgress returns name's in-memory progress, including an entry finalize holds, for the journal writer.
+func (r *pollingReceiver) currentProgress(name string) (BlobProgress, bool) {
+	r.mut.Lock()
+	defer r.mut.Unlock()
+	if prog, ok := r.checkpoint.ProgressFor(name); ok {
+		return prog, true
+	}
+	prog, ok := r.finalizing[name]
+	return prog, ok
+}
+
+// checkpointUnreadable reports whether the stored checkpoint failed to load and no poll has ended since.
+func (r *pollingReceiver) checkpointUnreadable() bool {
+	j := r.journal
+	if j == nil {
+		return false
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.unreadable
+}
+
+// journalProgress queues name's progress for the journal; the poll-end save covers it either way.
+func (r *pollingReceiver) journalProgress(name string) {
+	if r.journal != nil {
+		r.journal.enqueue(name)
+	}
 }
 
 // quarantineBlob marks a blob quarantined (kept, but ignored while unchanged) and refreshes
@@ -1018,6 +1208,7 @@ func (r *pollingReceiver) quarantineBlob(name string, lastModified time.Time, wa
 	prog.LastReadError = "" // quarantined, not a never-read-keep-retrying entry
 	r.checkpoint.UpdateProgress(name, prog)
 	r.mut.Unlock()
+	r.journalProgress(name)
 	if !wasQuarantined {
 		warn()
 	}
@@ -1035,6 +1226,7 @@ func (r *pollingReceiver) trackNeverReadFailure(blob *azureblob.BlobInfo, cause 
 		LastReadError: truncateError(cause),
 	})
 	r.mut.Unlock()
+	r.journalProgress(blob.Name)
 }
 
 // maxLastReadErrorLen bounds the persisted LastReadError: Azure SDK errors carry multi-KB response
@@ -1326,6 +1518,28 @@ func (r *pollingReceiver) checkpointKey() string {
 }
 
 func (r *pollingReceiver) makeCheckpoint(ctx context.Context) error {
+	return r.saveCheckpoint(ctx, true)
+}
+
+// foldJournal folds journaled progress for a poll that ends without finalizing, leaving the
+// watermark alone, so failing polls can't grow the journal without bound.
+func (r *pollingReceiver) foldJournal(ctx context.Context) {
+	if err := r.saveCheckpoint(ctx, false); err != nil {
+		r.logger.Error("Error saving checkpoint after failed poll", zap.Error(err))
+	}
+}
+
+// saveCheckpoint persists the checkpoint, folding the journal. makeCheckpoint (poll end, Shutdown) passes
+// advance to also apply the poll's watermark. foldJournal (errored poll) doesn't, and it saves only when the
+// journal holds or queues progress, or needs anchoring after a readable load.
+func (r *pollingReceiver) saveCheckpoint(ctx context.Context, advance bool) error {
+	// Lock order: journal, then checkpoint. No blob goroutine runs here, so holding both across I/O is fine.
+	j := r.journal
+	if j != nil {
+		j.mu.Lock()
+		defer j.mu.Unlock()
+		j.waitIdle()
+	}
 	r.mut.Lock()
 	defer r.mut.Unlock()
 	// Shutdown can run without a successful Start (this receiver's Start erroring, or another
@@ -1339,12 +1553,16 @@ func (r *pollingReceiver) makeCheckpoint(ctx context.Context) error {
 	// flags-off restart recovery is unchanged (an empty poll does not persist an
 	// advanced LastPollTime). The incremental path persists every poll so the
 	// per-blob progress map and the revisit anchor survive restarts.
-	if !r.isIncrementalFormat() && (r.lastBlob == nil || r.lastBlobTime == nil) {
+	if advance {
+		if !r.isIncrementalFormat() && (r.lastBlob == nil || r.lastBlobTime == nil) {
+			return nil
+		}
+		// Advance the name/time watermark when a blob set it (never on the append-growable path).
+		if r.lastBlob != nil && r.lastBlobTime != nil {
+			r.checkpoint.UpdateCheckpoint(*r.lastBlobTime, r.lastBlob.Name)
+		}
+	} else if j == nil || j.unreadable || (j.anchored && j.seq == 0 && len(j.pending) == 0) {
 		return nil
-	}
-	// Advance the name/time watermark when a blob set it (never on the append-growable path).
-	if r.lastBlob != nil && r.lastBlobTime != nil {
-		r.checkpoint.UpdateCheckpoint(*r.lastBlobTime, r.lastBlob.Name)
 	}
 	// The incremental path saves every poll, so log at Debug to avoid a line per interval;
 	// the legacy path saves only on a watermark advance, so keep it at Info.
@@ -1352,9 +1570,20 @@ func (r *pollingReceiver) makeCheckpoint(ctx context.Context) error {
 	if r.isIncrementalFormat() {
 		logCheckpointSaved = r.logger.Debug
 	}
-	// Safe to hold r.mut across this write: no blob goroutine is live during finalizePoll/Shutdown.
-	if err := r.checkpointStore.SaveStorageData(ctx, r.checkpointKey(), r.checkpoint); err != nil {
+	var err error
+	folded := j != nil && j.seq > 0
+	if folded {
+		err = r.foldBatch(ctx)
+	} else {
+		err = r.checkpointStore.SaveStorageData(ctx, r.checkpointKey(), r.checkpoint)
+	}
+	if err != nil {
 		return err
+	}
+	if j != nil {
+		// The save covers anything still queued; re-arm for the next poll.
+		j.pending, j.anchored, j.unreadable = map[string]struct{}{}, true, false
+		j.staleSaved = r.purgeStale(ctx, r.checkpoint, j) || folded
 	}
 	// Log only after a successful write, so "Checkpoint saved" never precedes a failed save.
 	logCheckpointSaved("Checkpoint saved",
@@ -1363,6 +1592,104 @@ func (r *pollingReceiver) makeCheckpoint(ctx context.Context) error {
 		zap.Int("tracked_blobs", len(r.checkpoint.Progress)),
 		zap.Time("last_poll_time", r.checkpoint.LastPollTime))
 	return nil
+}
+
+// foldBatch saves the checkpoint under the next epoch and deletes the folded entries in one batch. Callers hold j.mu and r.mut.
+func (r *pollingReceiver) foldBatch(ctx context.Context) error {
+	j := r.journal
+	ops, err := r.foldOps(j)
+	if err == nil {
+		err = j.batch.Batch(ctx, ops...)
+	}
+	return r.foldDone(j, err)
+}
+
+// foldOps returns the fold's batch: the checkpoint, now naming the next epoch, plus deletes of the folded
+// epoch's entries. The checkpoint also lists the folded epoch as stale, so if a store commits it without
+// the deletes, a later purge removes them. Callers hold j.mu and r.mut.
+func (r *pollingReceiver) foldOps(j *progressJournal) ([]*storage.Operation, error) {
+	r.checkpoint.JournalEpoch = j.epoch + 1
+	r.checkpoint.addStaleJournalEpoch(j.epoch, j.seq)
+	// An early fold can land mid-finalize, while the aged entries are held outside the checkpoint; save them too.
+	var held []string
+	for name, prog := range r.finalizing {
+		if _, ok := r.checkpoint.ProgressFor(name); !ok {
+			r.checkpoint.UpdateProgress(name, prog)
+			held = append(held, name)
+		}
+	}
+	data, err := r.checkpoint.Marshal()
+	for _, name := range held {
+		r.checkpoint.RemoveProgress(name)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return append([]*storage.Operation{storage.SetOperation(r.checkpointKey(), data)}, j.deleteOps(j.epoch, j.seq)...), nil
+}
+
+// foldDone applies a fold's outcome. A failed batch may still have committed in part (a store may split a
+// big one), so both epochs go stale. Callers hold j.mu and r.mut.
+func (r *pollingReceiver) foldDone(j *progressJournal, err error) error {
+	old := j.epoch
+	if err != nil {
+		r.checkpoint.addStaleJournalEpoch(old+1, 0)
+		j.epoch, j.seq, j.anchored = r.newJournalEpoch(journalEpochFloor(r.checkpoint)), 0, false
+		r.checkpoint.JournalEpoch = j.epoch
+		return err
+	}
+	r.checkpoint.dropStaleJournalEpoch(old)
+	j.epoch, j.seq = old+1, 0
+	return nil
+}
+
+// foldEarly folds an epoch that reached foldAt mid-poll. The writer runs it still marked flushing, so other
+// saves wait; both locks are released across the write, so blob goroutines aren't held by storage.
+func (r *pollingReceiver) foldEarly(j *progressJournal) {
+	j.mu.Lock()
+	r.mut.Lock()
+	ops, err := r.foldOps(j)
+	r.mut.Unlock()
+	j.mu.Unlock()
+	if err == nil {
+		// The timeout starts after marshaling, so a large checkpoint doesn't eat into the write's budget.
+		ctx, cancel := context.WithTimeout(context.Background(), journalWriteTimeout)
+		err = j.batch.Batch(ctx, ops...)
+		cancel()
+	}
+
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	r.mut.Lock()
+	defer r.mut.Unlock()
+	if err := r.foldDone(j, err); err != nil {
+		r.logger.Warn("Error folding blob progress journal; pausing per-blob saves until the checkpoint is saved", zap.Error(err))
+	} else {
+		j.staleSaved = true
+	}
+	j.flushing = false
+	j.idle.Broadcast()
+}
+
+// settleJournal re-saves the checkpoint when the last save named epochs since deleted (a fold's, or ones it
+// purged), so a clean restart doesn't probe them; a crash first leaves them named, and the next start purges them.
+func (r *pollingReceiver) settleJournal(ctx context.Context) {
+	j := r.journal
+	if j == nil {
+		return
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	r.mut.Lock()
+	defer r.mut.Unlock()
+	if !j.staleSaved {
+		return
+	}
+	if err := r.checkpointStore.SaveStorageData(ctx, r.checkpointKey(), r.checkpoint); err != nil {
+		r.logger.Warn("Error re-saving checkpoint after the final fold; the next start re-checks its entries", zap.Error(err))
+		return
+	}
+	j.staleSaved = false
 }
 
 // finalizePoll records the poll time, retires blobs that have aged out of the
@@ -1386,6 +1713,7 @@ func (r *pollingReceiver) finalizePoll(ctx context.Context, startingTime, ending
 		sealedPruneCutoff = endingTime.Add(-r.revisitWindow)
 	}
 	aged, giveUp := r.checkpoint.AgedOutProgress(startingTime.Add(-sealSkewTolerance), quarantinePruneCutoff, sealedPruneCutoff)
+	r.finalizing = aged
 	r.mut.Unlock()
 
 	// AgedOutProgress can't log; log its budget-exhausted drops here so a drop is never silent.
@@ -1395,6 +1723,9 @@ func (r *pollingReceiver) finalizePoll(ctx context.Context, startingTime, ending
 	}
 
 	r.finalizeAgedBlobs(ctx, aged)
+	r.mut.Lock()
+	r.finalizing = nil // each entry finalize worked on is now saved again or dropped
+	r.mut.Unlock()
 
 	if err := r.makeCheckpoint(ctx); err != nil {
 		r.logger.Error("Error saving checkpoint after poll", zap.Error(err))
@@ -1418,6 +1749,7 @@ func (r *pollingReceiver) finalizeAgedBlobs(ctx context.Context, aged map[string
 		if prog.LastReadError != "" && prog.Offset == 0 {
 			r.logger.Warn("Dropping blob that aged out without a successful read; its records were not ingested",
 				zap.String("blob", name), zap.String("last_error", prog.LastReadError))
+			r.finalized(name)
 			continue
 		}
 		// Re-read whatever remains past the stored offset one final time before
@@ -1456,6 +1788,8 @@ func (r *pollingReceiver) finalizeAgedBlobs(ctx context.Context, aged map[string
 			// than leaking it or retrying forever.
 			if err := r.azureClient.DeleteBlob(ctx, r.cfg.Container, name); err != nil && !azureblob.IsBlobNotFound(err) {
 				r.retrackOrQuarantine(name, prog, "delete", err)
+			} else {
+				r.finalized(name)
 			}
 			continue
 		}
@@ -1467,6 +1801,13 @@ func (r *pollingReceiver) finalizeAgedBlobs(ctx context.Context, aged map[string
 		prog.Sealed = true
 		r.saveProgress(name, prog)
 	}
+}
+
+// finalized releases name's held entry once finalize drops it for good, so an early fold no longer saves it.
+func (r *pollingReceiver) finalized(name string) {
+	r.mut.Lock()
+	delete(r.finalizing, name)
+	r.mut.Unlock()
 }
 
 // retrackOrQuarantine re-tracks prog for a later finalize retry. Every real failure increments
