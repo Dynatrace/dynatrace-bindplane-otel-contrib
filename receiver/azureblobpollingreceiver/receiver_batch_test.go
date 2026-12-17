@@ -444,7 +444,7 @@ func TestPollingReceiver_processBlobWholeTracked_PartialSendResumesUnchangedBlob
 
 func TestPollingReceiver_processBlobWholeTracked_RewrittenBlobPartialSendResumes(t *testing.T) {
 	// A blob read whole before, then rewritten and sent only in part, resumes after the delivered batch
-	// while its ETag is unchanged, keeping the earlier entry's identity so the mtime gate still re-reads it.
+	// while its ETag is unchanged. The failure starts a fresh entry for the rewrite, retried each poll.
 	oldLM := time.Date(2026, 12, 1, 13, 0, 0, 0, time.UTC)
 	lm := oldLM.Add(time.Hour)
 	keys := keysThen("a", "b")
@@ -467,11 +467,11 @@ func TestPollingReceiver_processBlobWholeTracked_RewrittenBlobPartialSendResumes
 	_, err := r.processBlobWholeTracked(context.Background(), blob)
 	require.ErrorIs(t, err, blobconsume.ErrDownstream)
 	prog, _ := cp.ProgressFor("b.gz")
-	require.Equal(t, prior.Offset, prog.Offset, "the earlier read's entry is kept")
-	require.Equal(t, oldLM, prog.LastModified)
-	require.Empty(t, prog.LastReadError, "not a never-read entry")
+	require.Zero(t, prog.Offset, "the earlier read's offset says nothing about the rewrite")
+	require.Equal(t, lm, prog.LastModified, "it ages from the undelivered rewrite")
+	require.NotEmpty(t, prog.LastReadError)
 	require.Equal(t, "e1", prog.WholeETag)
-	require.True(t, r.shouldParseBlob(blob, lm), "the changed mtime still re-reads it")
+	require.True(t, r.shouldParseBlob(blob, lm), "the failed read is retried")
 
 	_, err = r.processBlobWholeTracked(context.Background(), blob)
 	require.NoError(t, err)
@@ -497,7 +497,8 @@ func TestPollingReceiver_processBlobWholeTracked_RewrittenBlobUnresumableClearsM
 	_, err := r.processBlobWholeTracked(context.Background(), blob)
 	require.ErrorIs(t, err, errBlobDownloadTransient)
 	prog, _ := cp.ProgressFor("b.gz")
-	require.Equal(t, BlobProgress{Offset: 100, LastModified: oldLM}, prog, "a stale resume point for another ETag is dropped")
+	require.Equal(t, BlobProgress{LastModified: blob.LastModified, LastReadError: "blob download failed: boom"}, prog,
+		"a stale resume point for another ETag is dropped")
 }
 
 func TestPollingReceiver_processBlobWholeTracked_RewriteAfterListingIsNotResumed(t *testing.T) {
@@ -522,11 +523,13 @@ func TestPollingReceiver_processBlobWholeTracked_RewriteAfterListingIsNotResumed
 		})
 	next := &flakyLogs{failOn: map[int]bool{2: true}}
 	cp := NewPollingCheckpoint()
+	now := lm.Add(48 * time.Hour)
 	r := &pollingReceiver{
 		logger:      zap.NewNop(),
 		cfg:         &Config{Container: "c", BlobFormat: BlobFormatJSON, EnableIncrementalRead: true},
 		azureClient: mc, checkpoint: cp,
 		mut: &sync.Mutex{}, wg: &sync.WaitGroup{},
+		nowFn: func() time.Time { return now },
 	}
 	r.withConsumer(newBatchingConsumer(BlobFormatJSON, next))
 	listed := &azureblob.BlobInfo{Name: "b.gz", Size: int64(len(content)), LastModified: lm, ETag: "e1"}
@@ -537,13 +540,16 @@ func TestPollingReceiver_processBlobWholeTracked_RewriteAfterListingIsNotResumed
 	mu.Lock()
 	content, etag = gzipBytes(t, []byte(newRendered)), "e2"
 	mu.Unlock()
-	before, _ := cp.ProgressFor("b.gz")
 	stale := &azureblob.BlobInfo{Name: "b.gz", Size: int64(len(content)), LastModified: lm.Add(time.Hour), ETag: "e1"}
 	_, err = r.processBlobWholeTracked(context.Background(), stale) // still the old ETag
 	require.ErrorIs(t, err, azureblob.ErrBlobChanged)
 	require.Equal(t, keysThen("a"), next.delivered(), "nothing of the new content is sent under the old identity")
 	prog, _ := cp.ProgressFor("b.gz")
-	require.Equal(t, before, prog, "the entry is left as it was; the new ETag can't resume from it")
+	require.Equal(t, now, prog.LastModified, "dated now, since the rewrite is newer than the listing")
+	require.Zero(t, prog.WholeSent, "the new content has nothing to resume from")
+	require.NotEmpty(t, prog.LastReadError)
+	aged, _ := cp.AgedOutProgress(lm.Add(24*time.Hour), time.Time{}, time.Time{})
+	require.Empty(t, aged, "the stale listed mtime can't age it out before the next poll")
 	require.True(t, r.shouldParseBlob(listed, lm), "the next poll re-reads it")
 
 	relisted := &azureblob.BlobInfo{Name: "b.gz", Size: int64(len(content)), LastModified: lm, ETag: "e2"}

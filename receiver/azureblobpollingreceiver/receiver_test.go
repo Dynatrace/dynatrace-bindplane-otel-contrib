@@ -1072,7 +1072,7 @@ func TestPollingReceiver_processBlob(t *testing.T) {
 		_, err := r.processBlob(context.Background(), &azureblob.BlobInfo{Name: "flow/otlp.json", Size: int64(len(otlp))})
 		require.NoError(t, err)
 		mockClient.AssertExpectations(t)
-		mockClient.AssertNotCalled(t, "DownloadBlobStream")
+		mockClient.AssertNotCalled(t, "DownloadBlobStream", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 	})
 
 	t.Run("otlp buffered download error is returned", func(t *testing.T) {
@@ -1724,29 +1724,28 @@ func TestPollingReceiver_neverReadFailureTrackedAndLoggedAtAgeOut(t *testing.T) 
 	require.NotEmpty(t, prog.LastReadError, "the failure reason is recorded")
 
 	r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": prog})
-	mockClient.AssertNotCalled(t, "DeleteBlob") // never read, so never delete
+	mockClient.AssertNotCalled(t, "DeleteBlob", mock.Anything, mock.Anything, mock.Anything) // never read, so never delete
 	drops := logs.FilterMessageSnippet("aged out without a complete read").All()
 	require.Len(t, drops, 1, "the drop is logged once")
 	require.Equal(t, zap.ErrorLevel, drops[0].Level, "at error level, since records were lost")
 	require.NotEmpty(t, drops[0].ContextMap()["last_error"], "with the failure reason")
 }
 
-func TestPollingReceiver_trackNeverReadFailurePreservesQuarantine(t *testing.T) {
-	// Keep an existing Quarantined flag, but reset the stale prior offset/fingerprint.
+func TestPollingReceiver_trackNeverReadFailureClearsQuarantine(t *testing.T) {
+	// A quarantined blob that changed and then failed to read is a fresh never-read entry, so if it ages
+	// out unread its drop is logged rather than pruned silently at the quarantine horizon.
 	lm := time.Date(2026, 8, 31, 14, 0, 0, 0, time.UTC)
 	cp := NewPollingCheckpoint()
 	cp.UpdateProgress("b.json", BlobProgress{Quarantined: true, Offset: 42, Fingerprint: []byte("old")})
 	r := &pollingReceiver{checkpoint: cp, mut: &sync.Mutex{}}
 
-	r.trackNeverReadFailure(&azureblob.BlobInfo{Name: "b.json", LastModified: lm}, errors.New("throttled"))
+	r.trackNeverReadFailure(&azureblob.BlobInfo{Name: "b.json", LastModified: lm}, errors.New("throttled"), 0)
 
 	prog, ok := cp.ProgressFor("b.json")
 	require.True(t, ok)
-	require.True(t, prog.Quarantined, "quarantine survives a transient never-read failure")
-	require.Equal(t, int64(0), prog.Offset, "stale offset reset to the never-read state")
-	require.Empty(t, prog.Fingerprint, "stale fingerprint cleared")
-	require.NotEmpty(t, prog.LastReadError, "failure reason recorded")
-	require.Equal(t, lm, prog.LastModified)
+	require.Equal(t, BlobProgress{LastModified: lm, LastReadError: "throttled"}, prog, "nothing of the quarantined entry carries over")
+	aged, _ := cp.AgedOutProgress(lm.Add(time.Hour), lm.Add(-time.Hour), lm.Add(-time.Hour))
+	require.Contains(t, aged, "b.json", "it ages out at the revisit cutoff, where finalize logs the drop")
 }
 
 func TestPollingReceiver_processBlobsSkipsFilenameMismatch(t *testing.T) {
@@ -1835,6 +1834,57 @@ func TestPollingReceiver_neverReadGzipTrackedAndLoggedAtAgeOut(t *testing.T) {
 		"the drop is logged at error level")
 }
 
+func TestPollingReceiver_failedGzipRewriteIsKeptAtAgeOut(t *testing.T) {
+	// A read gzip blob rewritten near the aging cutoff whose re-read fails must not be deleted or sealed
+	// on the old entry's mtime: the rewrite was never delivered.
+	end := time.Date(2026, 12, 10, 14, 0, 0, 0, time.UTC)
+	window := 2 * time.Hour
+	priors := map[string]BlobProgress{
+		"read":        {Offset: 100},
+		"sealed":      {Offset: 100, Sealed: true},
+		"quarantined": {Offset: 100, Quarantined: true},
+	}
+	for _, deleteOnRead := range []bool{true, false} {
+		for name, prior := range priors {
+			t.Run(fmt.Sprintf("%s delete_on_read=%v", name, deleteOnRead), func(t *testing.T) {
+				core, logs := observer.New(zap.WarnLevel)
+				mc := new(azureblob.MockBlobClient)
+				mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "b.json.gz", mock.Anything).Return(nil, errors.New("throttled"))
+				cp := NewPollingCheckpoint()
+				prior.LastModified = end.Add(-window - time.Hour)
+				cp.UpdateProgress("b.json.gz", prior)
+				r := &pollingReceiver{
+					logger: zap.New(core),
+					cfg: &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, EnableIncrementalRead: true,
+						DeleteOnRead: deleteOnRead},
+					azureClient: mc, checkpoint: cp, revisitWindow: window, checkpointStore: newBatchStore(),
+					consumer: blobconsume.NewRecordsJSONLogsConsumer(new(consumertest.LogsSink), zap.NewNop()),
+					mut:      &sync.Mutex{}, wg: &sync.WaitGroup{},
+				}
+				rewrite := &azureblob.BlobInfo{Name: "b.json.gz", Size: 120, LastModified: end.Add(-time.Minute), ETag: "e2"}
+				_, err := r.processBlobWholeTracked(context.Background(), rewrite)
+				require.Error(t, err)
+
+				r.finalizePoll(context.Background(), end.Add(-window), end)
+				mc.AssertNotCalled(t, "DeleteBlob", mock.Anything, mock.Anything, mock.Anything)
+				prog, ok := cp.ProgressFor("b.json.gz")
+				require.True(t, ok, "the entry stays until the rewrite is read")
+				require.False(t, prog.Sealed)
+				require.False(t, prog.Quarantined, "the rewrite is new content, so it is retried, not ignored")
+				require.True(t, r.shouldParseBlob(rewrite, rewrite.LastModified), "the next poll retries the rewrite")
+
+				// Still failing when the rewrite itself ages out: drop it unread with an error, without a delete or a seal.
+				later := end.Add(window + sealSkewTolerance)
+				r.finalizePoll(context.Background(), later.Add(-window), later)
+				mc.AssertNotCalled(t, "DeleteBlob", mock.Anything, mock.Anything, mock.Anything)
+				_, ok = cp.ProgressFor("b.json.gz")
+				require.False(t, ok)
+				require.Equal(t, 1, logs.FilterMessageSnippet("aged out without a complete read").FilterLevelExact(zap.ErrorLevel).Len())
+			})
+		}
+	}
+}
+
 func TestPollingReceiver_recordsJSONNonObjectElementQuarantinedNotStalled(t *testing.T) {
 	lm := time.Date(2026, 8, 31, 14, 0, 0, 0, time.UTC)
 
@@ -1893,9 +1943,9 @@ func TestPollingReceiver_recordsJSONNonObjectElementQuarantinedNotStalled(t *tes
 	})
 }
 
-func TestPollingReceiver_gzipTransientFailureDoesNotClobberSuccess(t *testing.T) {
-	// A gzip blob read successfully (Offset>0), then rewritten and re-read with a transient failure,
-	// must keep its successful entry rather than being clobbered into a never-read one.
+func TestPollingReceiver_gzipTransientFailureStartsFreshEntry(t *testing.T) {
+	// A read gzip blob, rewritten and re-read with a transient failure, gets a fresh never-read entry
+	// for the rewrite: it is retried every poll, and an age-out drops it without a delete or a seal.
 	lm := time.Date(2026, 8, 31, 14, 0, 0, 0, time.UTC)
 	cp := NewPollingCheckpoint()
 	cp.UpdateProgress("b.json.gz", BlobProgress{Offset: 100, LastModified: lm})
@@ -1910,12 +1960,75 @@ func TestPollingReceiver_gzipTransientFailureDoesNotClobberSuccess(t *testing.T)
 		mut:         &sync.Mutex{},
 		wg:          &sync.WaitGroup{},
 	}
-	_, err := r.processBlobWholeTracked(context.Background(), &azureblob.BlobInfo{Name: "b.json.gz", Size: 20, LastModified: lm.Add(time.Minute)})
+	rewrite := &azureblob.BlobInfo{Name: "b.json.gz", Size: 20, LastModified: lm.Add(time.Minute)}
+	_, err := r.processBlobWholeTracked(context.Background(), rewrite)
 	require.Error(t, err)
 	prog, ok := cp.ProgressFor("b.json.gz")
 	require.True(t, ok)
-	require.Equal(t, int64(100), prog.Offset, "a prior successful entry is not clobbered by a transient failure")
-	require.Empty(t, prog.LastReadError, "and not marked never-read")
+	require.Zero(t, prog.Offset, "the earlier content's offset says nothing about the rewrite")
+	require.True(t, neverRead(prog))
+	require.True(t, r.shouldParseBlob(rewrite, rewrite.LastModified), "the next poll retries it")
+}
+
+func TestPollingReceiver_gzipDeletedBeforeReadIsDropped(t *testing.T) {
+	// A gzip blob deleted between listing and its read is gone, not failed: its entry is dropped
+	// quietly, so age-out doesn't warn about records that were never going to arrive.
+	for name, prior := range map[string]*BlobProgress{
+		"untracked": nil,
+		"read":      {Offset: 100},
+		"failed":    {LastReadError: "throttled"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lm := time.Date(2026, 8, 31, 14, 0, 0, 0, time.UTC)
+			cp := NewPollingCheckpoint()
+			if prior != nil {
+				p := *prior
+				p.LastModified = lm
+				cp.UpdateProgress("b.json.gz", p)
+			}
+			mc := new(azureblob.MockBlobClient)
+			mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "b.json.gz", mock.Anything).Return(nil, blobNotFoundErr())
+			core, logs := observer.New(zapcore.DebugLevel)
+			r := &pollingReceiver{
+				logger:      zap.New(core),
+				cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, EnableIncrementalRead: true},
+				azureClient: mc,
+				checkpoint:  cp,
+				consumer:    blobconsume.NewRecordsJSONLogsConsumer(new(consumertest.LogsSink), zap.NewNop()),
+				mut:         &sync.Mutex{},
+				wg:          &sync.WaitGroup{},
+			}
+			emitted, err := r.processBlobWholeTracked(context.Background(), &azureblob.BlobInfo{Name: "b.json.gz", Size: 20, LastModified: lm.Add(time.Minute)})
+			require.NoError(t, err, "a deleted blob is not a failed read")
+			require.False(t, emitted)
+			_, ok := cp.ProgressFor("b.json.gz")
+			require.False(t, ok, "the entry is dropped")
+			require.Equal(t, 1, logs.FilterMessageSnippet("deleted").FilterLevelExact(zapcore.DebugLevel).Len())
+		})
+	}
+}
+
+func TestPollingReceiver_failedGzipRewriteResetsFinalizeFailures(t *testing.T) {
+	// Finalize failures belong to the earlier content: a rewrite that fails to read starts over, so an
+	// age-out takes the unread-drop path, not the finalize-exhausted one.
+	lm := time.Date(2026, 8, 31, 14, 0, 0, 0, time.UTC)
+	cp := NewPollingCheckpoint()
+	cp.UpdateProgress("b.json.gz", BlobProgress{Offset: 100, LastModified: lm, FinalizeFailures: 2})
+	mc := new(azureblob.MockBlobClient)
+	mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "b.json.gz", mock.Anything).Return(nil, errors.New("throttled"))
+	r := &pollingReceiver{
+		logger:      zap.NewNop(),
+		cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, EnableIncrementalRead: true},
+		azureClient: mc,
+		checkpoint:  cp,
+		consumer:    blobconsume.NewRecordsJSONLogsConsumer(new(consumertest.LogsSink), zap.NewNop()),
+		mut:         &sync.Mutex{},
+		wg:          &sync.WaitGroup{},
+	}
+	_, err := r.processBlobWholeTracked(context.Background(), &azureblob.BlobInfo{Name: "b.json.gz", Size: 20, LastModified: lm.Add(time.Minute)})
+	require.Error(t, err)
+	prog, _ := cp.ProgressFor("b.json.gz")
+	require.Zero(t, prog.FinalizeFailures)
 }
 
 func TestTruncateError(t *testing.T) {
@@ -2031,7 +2144,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		r.withConsumer(blobconsume.NewNDJSONLogsConsumer(sink, zap.NewNop()))
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {Offset: 10}})
 		require.Equal(t, 1, sink.LogRecordCount(), "the complete line before the truncation is emitted")
-		mockClient.AssertNotCalled(t, "DeleteBlob")
+		mockClient.AssertNotCalled(t, "DeleteBlob", mock.Anything, mock.Anything, mock.Anything)
 		got, ok := cp.ProgressFor("b.json")
 		require.True(t, ok, "the blob is kept, not dropped")
 		require.True(t, got.Quarantined, "and quarantined so a later completed write is re-read")
@@ -2056,7 +2169,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		r.withConsumer(blobconsume.NewNDJSONLogsConsumer(sink, zap.NewNop()))
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {Offset: 10}})
 		require.Equal(t, 1, sink.LogRecordCount(), "the complete object line is emitted")
-		mockClient.AssertNotCalled(t, "DeleteBlob")
+		mockClient.AssertNotCalled(t, "DeleteBlob", mock.Anything, mock.Anything, mock.Anything)
 		got, ok := cp.ProgressFor("b.json")
 		require.True(t, ok, "the blob is kept, not dropped")
 		require.True(t, got.Quarantined, "a valid non-object final line is treated as unparseable, not dropped")
@@ -2079,7 +2192,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		}
 		r.withConsumer(blobconsume.NewNDJSONLogsConsumer(consumertest.NewErr(errors.New("queue full")), zap.NewNop()))
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {Offset: 0, LastModified: time.Unix(100, 0)}})
-		mc.AssertNotCalled(t, "DeleteBlob")
+		mc.AssertNotCalled(t, "DeleteBlob", mock.Anything, mock.Anything, mock.Anything)
 		got, ok := cp.ProgressFor("b.json")
 		require.True(t, ok, "re-tracked for retry, not deleted")
 		require.False(t, got.Quarantined)
@@ -2119,7 +2232,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		}
 		r.withConsumer(blobconsume.NewLineTextLogsConsumer(consumertest.NewErr(errors.New("queue full"))))
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.txt": {Offset: 0, LastModified: time.Unix(100, 0)}})
-		mc.AssertNotCalled(t, "DeleteBlob")
+		mc.AssertNotCalled(t, "DeleteBlob", mock.Anything, mock.Anything, mock.Anything)
 		got, ok := cp.ProgressFor("b.txt")
 		require.True(t, ok, "re-tracked for retry, not deleted")
 		require.False(t, got.Quarantined)
@@ -2186,7 +2299,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 			wg:          &sync.WaitGroup{},
 		}
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json.gz": {Offset: 100}})
-		mockClient.AssertNotCalled(t, "DownloadBlobRange")
+		mockClient.AssertNotCalled(t, "DownloadBlobRange", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 		mockClient.AssertExpectations(t)
 	})
 
@@ -2207,8 +2320,8 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 			wg:          &sync.WaitGroup{},
 		}
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json.gz": {Offset: 100, LastModified: time.Unix(100, 0)}})
-		mockClient.AssertNotCalled(t, "DownloadBlobRange")
-		mockClient.AssertNotCalled(t, "DeleteBlob")
+		mockClient.AssertNotCalled(t, "DownloadBlobRange", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		mockClient.AssertNotCalled(t, "DeleteBlob", mock.Anything, mock.Anything, mock.Anything)
 		got, ok := cp.ProgressFor("b.json.gz")
 		require.True(t, ok, "the gzip entry is kept, not dropped")
 		require.True(t, got.Sealed, "and marked Sealed so the mtime gate skips it")
@@ -2231,7 +2344,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 			wg:          &sync.WaitGroup{},
 		}
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {Offset: 42, LastModified: time.Unix(100, 0)}})
-		mockClient.AssertNotCalled(t, "DeleteBlob")
+		mockClient.AssertNotCalled(t, "DeleteBlob", mock.Anything, mock.Anything, mock.Anything)
 		got, ok := cp.ProgressFor("b.json")
 		require.True(t, ok, "the sealed blob's entry is kept, not dropped")
 		require.True(t, got.Sealed, "and marked Sealed so a later resume reads from its offset")
@@ -2256,7 +2369,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		}
 		prog := BlobProgress{Offset: 5, LastModified: time.Now().UTC()}
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": prog})
-		mockClient.AssertNotCalled(t, "DeleteBlob")
+		mockClient.AssertNotCalled(t, "DeleteBlob", mock.Anything, mock.Anything, mock.Anything)
 		got, ok := r.checkpoint.ProgressFor("b.json")
 		require.True(t, ok, "the flush-failed blob is re-tracked for a later retry")
 		require.False(t, got.Quarantined, "a single failure re-tracks rather than quarantines")
@@ -2331,7 +2444,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		}
 		r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()))
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {Offset: 19, LastModified: time.Unix(100, 0)}})
-		mockClient.AssertNotCalled(t, "DeleteBlob")
+		mockClient.AssertNotCalled(t, "DeleteBlob", mock.Anything, mock.Anything, mock.Anything)
 		got, ok := cp.ProgressFor("b.json")
 		require.True(t, ok, "the blob with stranded records is kept")
 		require.True(t, got.Quarantined, "and quarantined rather than deleted")
@@ -2402,7 +2515,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 			}
 			prog = got // feed the re-tracked progress into the next poll
 		}
-		mockClient.AssertNotCalled(t, "DeleteBlob")
+		mockClient.AssertNotCalled(t, "DeleteBlob", mock.Anything, mock.Anything, mock.Anything)
 	})
 
 	t.Run("a transient blob-op outage never quarantines the still-readable tail", func(t *testing.T) {
@@ -2433,7 +2546,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 			require.Equal(t, i, got.FinalizeFailures, "counts as an attempt each poll but never quarantines")
 			prog = got
 		}
-		mockClient.AssertNotCalled(t, "DeleteBlob")
+		mockClient.AssertNotCalled(t, "DeleteBlob", mock.Anything, mock.Anything, mock.Anything)
 	})
 
 	t.Run("a persistently failing delete is bounded and quarantines", func(t *testing.T) {
@@ -2522,7 +2635,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 			require.Equal(t, i, got.FinalizeFailures, "counts as an attempt each poll but never quarantines")
 			prog = got
 		}
-		mockClient.AssertNotCalled(t, "DeleteBlob")
+		mockClient.AssertNotCalled(t, "DeleteBlob", mock.Anything, mock.Anything, mock.Anything)
 	})
 
 	t.Run("a seal-flush offset reset re-establishes the fingerprint from the replacement", func(t *testing.T) {
@@ -2603,14 +2716,10 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		require.False(t, ok, "a clean seal deletes")
 	})
 
-	t.Run("blob deleted out from under the seal read is tolerated, then deleted", func(t *testing.T) {
-		// A blob that vanished before the seal read returns "blob not found", which
-		// means "nothing to flush" rather than a retryable failure, so the delete
-		// (a harmless no-op on an already-gone blob) still runs.
+	t.Run("blob deleted before the seal read drops its entry with no delete", func(t *testing.T) {
 		mockClient := new(azureblob.MockBlobClient)
 		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(7), int64(defaultReadChunkSize)).
 			Return(nil, -1, blobNotFoundErr())
-		mockClient.EXPECT().DeleteBlob(mock.Anything, "c", "b.json").Return(nil)
 		r := &pollingReceiver{
 			logger:      zap.NewNop(),
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatJSON, DeleteOnRead: true, EnableIncrementalRead: true},
@@ -2624,6 +2733,27 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		_, ok := r.checkpoint.ProgressFor("b.json")
 		require.False(t, ok, "a not-found blob is not re-tracked")
 		mockClient.AssertExpectations(t)
+		mockClient.AssertNotCalled(t, "DeleteBlob", mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	t.Run("blob deleted before the seal read drops its entry without delete_on_read", func(t *testing.T) {
+		mockClient := new(azureblob.MockBlobClient)
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(7), int64(defaultReadChunkSize)).
+			Return(nil, -1, blobNotFoundErr())
+		r := &pollingReceiver{
+			logger:      zap.NewNop(),
+			cfg:         &Config{Container: "c", BlobFormat: BlobFormatJSON, EnableIncrementalRead: true},
+			azureClient: mockClient,
+			checkpoint:  NewPollingCheckpoint(),
+			consumer:    blobconsume.NewNDJSONLogsConsumer(new(consumertest.LogsSink), zap.NewNop()),
+			mut:         &sync.Mutex{},
+			wg:          &sync.WaitGroup{},
+		}
+		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {Offset: 7}})
+		_, ok := r.checkpoint.ProgressFor("b.json")
+		require.False(t, ok, "a deleted blob is not kept as sealed")
+		mockClient.AssertExpectations(t)
+		mockClient.AssertNotCalled(t, "DeleteBlob", mock.Anything, mock.Anything, mock.Anything)
 	})
 
 	t.Run("flag off: aged entries are neither flushed nor deleted", func(t *testing.T) {
@@ -2641,8 +2771,8 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 			wg:          &sync.WaitGroup{},
 		}
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {Offset: 5}})
-		mockClient.AssertNotCalled(t, "DownloadBlobRange")
-		mockClient.AssertNotCalled(t, "DeleteBlob")
+		mockClient.AssertNotCalled(t, "DownloadBlobRange", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		mockClient.AssertNotCalled(t, "DeleteBlob", mock.Anything, mock.Anything, mock.Anything)
 	})
 
 	t.Run("unparseable sealed records-json is kept and quarantined, not deleted", func(t *testing.T) {
@@ -2663,7 +2793,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 			wg:          &sync.WaitGroup{},
 		}
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {Offset: 0}})
-		mockClient.AssertNotCalled(t, "DeleteBlob")
+		mockClient.AssertNotCalled(t, "DeleteBlob", mock.Anything, mock.Anything, mock.Anything)
 		got, ok := cp.ProgressFor("b.json")
 		require.True(t, ok, "the unparseable blob is kept, not dropped")
 		require.True(t, got.Quarantined, "and marked quarantined")
@@ -2741,7 +2871,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		}
 		staleFp := blobconsume.Fingerprint([]byte(`{"old":"content"}`), defaultFingerprintSize)
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {Offset: 10, Fingerprint: staleFp, LastModified: time.Unix(100, 0)}})
-		mc.AssertNotCalled(t, "DeleteBlob")
+		mc.AssertNotCalled(t, "DeleteBlob", mock.Anything, mock.Anything, mock.Anything)
 		got, ok := cp.ProgressFor("b.json")
 		require.True(t, ok, "re-tracked for retry")
 		require.Equal(t, []byte(`{"new":"content"}`), got.Fingerprint, "the fingerprint is re-established from the replacement's head, not dropped to nil")
@@ -2766,7 +2896,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 			wg:          &sync.WaitGroup{},
 		}
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {Offset: 19}})
-		mockClient.AssertNotCalled(t, "DeleteBlob")
+		mockClient.AssertNotCalled(t, "DeleteBlob", mock.Anything, mock.Anything, mock.Anything)
 		got, ok := cp.ProgressFor("b.json")
 		require.True(t, ok, "the corrupted-tail blob is kept, not dropped")
 		require.True(t, got.Quarantined, "and marked quarantined")
@@ -2808,7 +2938,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		}
 		r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(consumertest.NewErr(errors.New("downstream boom")), zap.NewNop()))
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {Offset: 19}})
-		mockClient.AssertNotCalled(t, "DeleteBlob")
+		mockClient.AssertNotCalled(t, "DeleteBlob", mock.Anything, mock.Anything, mock.Anything)
 		got, ok := cp.ProgressFor("b.json")
 		require.True(t, ok, "a transient flush error re-tracks for retry")
 		require.False(t, got.Quarantined, "a transient error does not quarantine")
@@ -2831,7 +2961,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		}
 		r.withConsumer(blobconsume.NewNDJSONLogsConsumer(consumertest.NewErr(errors.New("downstream boom")), zap.NewNop()))
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {Offset: 7}})
-		mockClient.AssertNotCalled(t, "DeleteBlob")
+		mockClient.AssertNotCalled(t, "DeleteBlob", mock.Anything, mock.Anything, mock.Anything)
 		got, ok := cp.ProgressFor("b.json")
 		require.True(t, ok, "a transient flush error re-tracks for retry")
 		require.False(t, got.Quarantined, "a transient error does not quarantine")
@@ -2866,10 +2996,30 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		mockClient.AssertExpectations(t)
 	})
 
-	t.Run("seal identity read returning not-found is tolerated, then deletes", func(t *testing.T) {
+	t.Run("seal identity read returning not-found drops the entry with no delete", func(t *testing.T) {
 		mockClient := new(azureblob.MockBlobClient)
 		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultFingerprintSize)).
 			Return(nil, -1, blobNotFoundErr())
+		r := &pollingReceiver{
+			logger:      zap.NewNop(),
+			cfg:         &Config{Container: "c", BlobFormat: BlobFormatJSON, DeleteOnRead: true, EnableIncrementalRead: true},
+			azureClient: mockClient,
+			checkpoint:  NewPollingCheckpoint(),
+			consumer:    blobconsume.NewNDJSONLogsConsumer(new(consumertest.LogsSink), zap.NewNop()),
+			mut:         &sync.Mutex{},
+			wg:          &sync.WaitGroup{},
+		}
+		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {Offset: 50, Fingerprint: []byte("fp")}})
+		_, ok := r.checkpoint.ProgressFor("b.json")
+		require.False(t, ok, "a not-found blob is not re-tracked")
+		mockClient.AssertExpectations(t)
+		mockClient.AssertNotCalled(t, "DeleteBlob", mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	t.Run("seal identity read of an emptied blob has nothing to flush, then deletes", func(t *testing.T) {
+		mockClient := new(azureblob.MockBlobClient)
+		mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultFingerprintSize)).
+			Return(nil, -1, invalidRangeErr())
 		mockClient.EXPECT().DeleteBlob(mock.Anything, "c", "b.json").Return(nil)
 		r := &pollingReceiver{
 			logger:      zap.NewNop(),
@@ -2881,6 +3031,8 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 			wg:          &sync.WaitGroup{},
 		}
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {Offset: 50, Fingerprint: []byte("fp")}})
+		_, ok := r.checkpoint.ProgressFor("b.json")
+		require.False(t, ok, "a deleted blob is not re-tracked")
 		mockClient.AssertExpectations(t)
 	})
 
@@ -2900,7 +3052,7 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 		}
 		prog := BlobProgress{Offset: 50, Fingerprint: []byte("fp")}
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": prog})
-		mockClient.AssertNotCalled(t, "DeleteBlob")
+		mockClient.AssertNotCalled(t, "DeleteBlob", mock.Anything, mock.Anything, mock.Anything)
 		got, ok := cp.ProgressFor("b.json")
 		require.True(t, ok, "a transient identity-read error re-tracks for retry")
 		require.False(t, got.Quarantined, "a single failure re-tracks rather than quarantines")
@@ -3130,7 +3282,7 @@ func TestPollingReceiver_processBlobIncremental_QuarantinesNonJSONExtension(t *t
 		}
 		lm := time.Now().UTC()
 		require.NoError(t, procErr(r.processBlobIncremental(context.Background(), &azureblob.BlobInfo{Name: "data.csv", Size: 10, LastModified: lm})))
-		mockClient.AssertNotCalled(t, "DownloadBlobRange")
+		mockClient.AssertNotCalled(t, "DownloadBlobRange", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 		got, ok := cp.ProgressFor("data.csv")
 		require.True(t, ok, "the unsupported blob is tracked so the mtime gate throttles it")
 		require.True(t, got.Quarantined)
@@ -3222,7 +3374,7 @@ func TestPollingReceiver_processBlobGoRoutine_ProcessedCount(t *testing.T) {
 		r.wg.Add(1)
 		r.processBlobGoRoutine(context.Background(), &azureblob.BlobInfo{Name: "data.csv", Size: 10, LastModified: bt}, &bt, &count)
 		require.Equal(t, int64(0), count.Load(), "a no-op blob is handled but not counted as processed")
-		mc.AssertNotCalled(t, "DownloadBlobRange")
+		mc.AssertNotCalled(t, "DownloadBlobRange", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 	})
 }
 
@@ -3717,10 +3869,10 @@ func TestPollingReceiver_processBlobIncremental_PermanentReadErrorQuarantines(t 
 	})
 }
 
-func TestPollingReceiver_processBlobIncremental_BlobNotFoundTolerated(t *testing.T) {
+func TestPollingReceiver_processBlobIncremental_BlobNotFoundDropsEntry(t *testing.T) {
 	lm := time.Date(2026, 8, 31, 14, 0, 0, 0, time.UTC)
 
-	t.Run("not found on the fingerprint read is tolerated", func(t *testing.T) {
+	t.Run("not found on the fingerprint read", func(t *testing.T) {
 		cp := NewPollingCheckpoint()
 		cp.UpdateProgress("b.json", BlobProgress{Offset: 10, Fingerprint: []byte("fp"), LastModified: lm})
 		mc := new(azureblob.MockBlobClient)
@@ -3732,18 +3884,24 @@ func TestPollingReceiver_processBlobIncremental_BlobNotFoundTolerated(t *testing
 			mut: &sync.Mutex{}, wg: &sync.WaitGroup{},
 		}
 		require.NoError(t, procErr(r.processBlobIncremental(context.Background(), &azureblob.BlobInfo{Name: "b.json", Size: 10, LastModified: lm.Add(time.Minute)})))
+		_, ok := cp.ProgressFor("b.json")
+		require.False(t, ok, "a deleted blob's entry is dropped, as on the gzip path")
 	})
 
-	t.Run("not found on the delta read is tolerated", func(t *testing.T) {
+	t.Run("not found on the delta read", func(t *testing.T) {
 		mc := new(azureblob.MockBlobClient)
 		mc.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", int64(0), int64(defaultReadChunkSize)).
 			Return(nil, -1, blobNotFoundErr())
+		cp := NewPollingCheckpoint()
+		cp.UpdateProgress("b.json", BlobProgress{LastModified: lm, LastReadError: "throttled"})
 		r := &pollingReceiver{
 			logger: zap.NewNop(), cfg: &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, EnableIncrementalRead: true},
-			azureClient: mc, checkpoint: NewPollingCheckpoint(), consumer: blobconsume.NewRecordsJSONLogsConsumer(new(consumertest.LogsSink), zap.NewNop()),
+			azureClient: mc, checkpoint: cp, consumer: blobconsume.NewRecordsJSONLogsConsumer(new(consumertest.LogsSink), zap.NewNop()),
 			mut: &sync.Mutex{}, wg: &sync.WaitGroup{},
 		}
-		require.NoError(t, procErr(r.processBlobIncremental(context.Background(), &azureblob.BlobInfo{Name: "b.json", Size: 10, LastModified: lm})))
+		require.NoError(t, procErr(r.processBlobIncremental(context.Background(), &azureblob.BlobInfo{Name: "b.json", Size: 10, LastModified: lm.Add(time.Minute)})))
+		_, ok := cp.ProgressFor("b.json")
+		require.False(t, ok, "a never-read entry isn't left to age out as a failed read")
 	})
 }
 
@@ -4211,7 +4369,7 @@ func TestPollingReceiver_finalizePoll_skewToleranceRetainsBlob(t *testing.T) {
 		r.finalizePoll(context.Background(), now, now)
 		_, ok := r.checkpoint.ProgressFor("b.json")
 		require.True(t, ok, "a blob within the skew tolerance stays tracked")
-		mc.AssertNotCalled(t, "DownloadBlobRange")
+		mc.AssertNotCalled(t, "DownloadBlobRange", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 	})
 
 	t.Run("beyond tolerance: aged out and sealed", func(t *testing.T) {
@@ -4321,6 +4479,72 @@ func TestPollingReceiver_shouldProcessBlob_ReadsWatermarkUnderLock(t *testing.T)
 			}
 			close(stop)
 			<-done
+		})
+	}
+}
+
+func TestPollingReceiver_failedReadRetriedEveryPollUntilDropped(t *testing.T) {
+	// With use_last_modified, a blob whose read keeps failing is retried on every poll until its entry
+	// ages out and is dropped with an error, including the polls after its mtime leaves the listing
+	// window but before the aging cutoff (sealSkewTolerance later).
+	start := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	now := start
+	lm := start.Add(-30 * time.Second)
+	mc := new(azureblob.MockBlobClient)
+	mc.EXPECT().StreamBlobs(mock.Anything, "c", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Run(func(_ context.Context, _ string, _ *string, _ chan error, blobChan chan []*azureblob.BlobInfo, doneChan chan struct{}) {
+			blobChan <- []*azureblob.BlobInfo{{Name: "b.json.gz", Size: 20, LastModified: lm}}
+			close(doneChan)
+		})
+	downloads := 0
+	mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "b.json.gz", mock.Anything).
+		Run(func(context.Context, string, string, string) { downloads++ }).
+		Return(nil, &azcore.ResponseError{ErrorCode: string(bloberror.ServerBusy)})
+	core, logs := observer.New(zap.WarnLevel)
+	r := &pollingReceiver{
+		logger:             zap.New(core),
+		cfg:                &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, EnableIncrementalRead: true, UseLastModified: true},
+		azureClient:        mc,
+		checkpoint:         NewPollingCheckpoint(),
+		checkpointStore:    storageclient.NewNopStorage(),
+		supportedTelemetry: pipeline.SignalLogs,
+		consumer:           blobconsume.NewRecordsJSONLogsConsumer(new(consumertest.LogsSink), zap.NewNop()),
+		mut:                &sync.Mutex{},
+		wg:                 &sync.WaitGroup{},
+		nowFn:              func() time.Time { return now },
+		initialLookback:    time.Hour,
+		revisitWindow:      2 * time.Minute,
+	}
+	polls := 0
+	for ; polls < 30; polls++ {
+		r.runPoll(context.Background())
+		require.Equal(t, polls+1, downloads, "poll %d retried the failed blob", polls+1)
+		if _, ok := r.checkpoint.ProgressFor("b.json.gz"); !ok {
+			break
+		}
+		now = now.Add(time.Minute)
+	}
+	require.Less(t, polls, 30, "the failing blob is eventually dropped")
+	require.Greater(t, polls, 3, "the retries outlast the listing window")
+	require.Equal(t, 1, logs.FilterMessageSnippet("aged out without a complete read").FilterLevelExact(zap.ErrorLevel).Len())
+}
+
+func TestPollingReceiver_shouldProcessBlob_PendingReadOutsideWindow(t *testing.T) {
+	// Only the incremental path keeps a pending read in range past the window's start.
+	start := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	blob := &azureblob.BlobInfo{Name: "b.json", LastModified: start.Add(-time.Minute)}
+	for _, incremental := range []bool{true, false} {
+		t.Run(fmt.Sprintf("incremental=%v", incremental), func(t *testing.T) {
+			cp := NewPollingCheckpoint()
+			cp.UpdateProgress(blob.Name, BlobProgress{LastModified: blob.LastModified, LastReadError: "throttled"})
+			r := &pollingReceiver{
+				logger:     zap.NewNop(),
+				cfg:        &Config{BlobFormat: BlobFormatRecordsJSON, EnableIncrementalRead: incremental, UseLastModified: true},
+				checkpoint: cp,
+				mut:        &sync.Mutex{},
+			}
+			_, ok, _ := r.shouldProcessBlob(blob, start, start.Add(time.Minute))
+			require.Equal(t, incremental, ok)
 		})
 	}
 }

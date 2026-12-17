@@ -284,7 +284,7 @@ func TestPollingReceiver_flushSealedBlob_MidFlushReadOutcomes(t *testing.T) {
 	next := &flakyLogs{}
 	r := chunkReceiver(tc, blob, NewPollingCheckpoint(), next, 10, minFingerprintSize)
 	off, fp, err := r.flushSealedBlob(context.Background(), "b.json", BlobProgress{LastModified: chunkLM})
-	require.NoError(t, err, "a blob deleted mid-flush has nothing left to flush")
+	require.ErrorIs(t, err, errSealedBlobGone, "a blob deleted mid-flush has nothing left to flush")
 	require.Equal(t, int64(10), off, "the chunk read before stays committed")
 	require.Equal(t, content[:10], fp, "the fingerprint covers the consumed prefix")
 	require.Equal(t, []string{"a"}, next.delivered())

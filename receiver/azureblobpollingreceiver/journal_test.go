@@ -640,7 +640,7 @@ func TestPollingReceiver_Journal_EveryProgressWriterPersists(t *testing.T) {
 	startTestJournal(t, r)
 
 	blob := &azureblob.BlobInfo{Name: "n.json", LastModified: journalTestNow}
-	r.trackNeverReadFailure(blob, errors.New("read boom"))
+	r.trackNeverReadFailure(blob, errors.New("read boom"), 0)
 	r.quarantineBlob("q.json", journalTestNow, func() {})
 	r.saveProgress("s.json", BlobProgress{Offset: 1, LastModified: journalTestNow})
 	r.journalProgress("untracked.json") // no in-memory entry: nothing to write

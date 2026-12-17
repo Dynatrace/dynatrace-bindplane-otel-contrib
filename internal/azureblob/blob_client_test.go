@@ -72,7 +72,7 @@ func TestIsPermanentError(t *testing.T) {
 	// Throttling, transient service errors, plain errors, and nil are not permanent, so the
 	// caller keeps retrying instead of quarantining a still-readable blob.
 	require.False(t, IsPermanentError(&azcore.ResponseError{ErrorCode: string(bloberror.ResourceNotFound)}),
-		"a missing blob is not-found, not permanent, so it ages out silently")
+		"a missing blob is not-found, not permanent: its entry is dropped")
 	require.False(t, IsPermanentError(&azcore.ResponseError{ErrorCode: string(bloberror.ServerBusy)}),
 		"throttling is transient, not permanent")
 	require.False(t, IsPermanentError(&azcore.ResponseError{ErrorCode: string(bloberror.InternalError)}),

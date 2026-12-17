@@ -67,7 +67,7 @@ func IsPermanentError(err error) bool {
 		// Missing/misnamed container: a per-blob read can't create it, so it can never succeed
 		// (near-unreachable per-blob since listing fails first, but classified here so it
 		// quarantines rather than retrying every poll if it ever does surface). A missing blob
-		// (ResourceNotFound) is handled as not-found, not permanent, so it ages out silently.
+		// (ResourceNotFound) is handled as not-found, not permanent: its entry is dropped.
 		bloberror.ContainerNotFound,
 		bloberror.InvalidResourceName,
 	)

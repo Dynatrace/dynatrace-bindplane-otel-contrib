@@ -802,7 +802,7 @@ func (r *pollingReceiver) shouldParseBlob(blob *azureblob.BlobInfo, blobTime tim
 			return true
 		}
 		// A failed or unfinished read (see LastReadError) retries every poll despite an unchanged mtime until it succeeds or ages out.
-		if prog.LastReadError != "" || prog.ReadInProgress {
+		if readPending(prog) {
 			return true
 		}
 		return !blob.LastModified.Equal(prog.LastModified)
@@ -810,6 +810,22 @@ func (r *pollingReceiver) shouldParseBlob(blob *azureblob.BlobInfo, blobTime tim
 	r.mut.Lock()
 	defer r.mut.Unlock()
 	return r.checkpoint.ShouldParse(blobTime, blob.Name)
+}
+
+// readPending reports a failed or unfinished read that is retried until it succeeds or ages out.
+func readPending(prog BlobProgress) bool {
+	return prog.LastReadError != "" || prog.ReadInProgress
+}
+
+// retryPending reports whether an incremental blob's tracked read is pending (see readPending).
+func (r *pollingReceiver) retryPending(name string) bool {
+	if !r.isIncrementalFormat() {
+		return false
+	}
+	r.mut.Lock()
+	prog, ok := r.checkpoint.ProgressFor(name)
+	r.mut.Unlock()
+	return ok && readPending(prog)
 }
 
 // lastTs returns the name/time watermark, read under the mutex like the rest of the checkpoint.
@@ -832,6 +848,11 @@ func (r *pollingReceiver) shouldProcessBlob(blob *azureblob.BlobInfo, startingTi
 		}
 		shouldParse := r.shouldParseBlob(blob, blob.LastModified)
 		inRange := blobconsume.IsInTimeRange(blob.LastModified, startingTime, endingTime)
+		// A failed read keeps retrying after its mtime leaves the window, until finalizePoll drops it
+		// (sealSkewTolerance later), so no poll skips it silently.
+		if !inRange && blob.LastModified.Before(startingTime) && r.retryPending(blob.Name) {
+			inRange = true
+		}
 		if !shouldParse {
 			r.logger.Debug("Skipping blob, already processed (checkpoint)",
 				zap.String("blob", blob.Name),
@@ -1243,6 +1264,12 @@ func (r *pollingReceiver) journalProgress(name string) {
 	}
 }
 
+// dropDeletedBlob drops the entry of a blob deleted since it was listed: nothing is left to read or finalize.
+func (r *pollingReceiver) dropDeletedBlob(name string) {
+	r.logger.Debug("Blob deleted since it was listed; dropping its entry", zap.String("blob", name))
+	r.dropProgress(name)
+}
+
 // dropProgress removes name's entry and journals the removal.
 func (r *pollingReceiver) dropProgress(name string) {
 	r.mut.Lock()
@@ -1273,17 +1300,18 @@ func (r *pollingReceiver) quarantineBlob(name string, lastModified time.Time, wa
 	}
 }
 
-// trackNeverReadFailure records the failure reason on a never-read (offset 0) entry so its drop is
-// logged if it ages out unread. It keeps an existing Quarantined flag but resets Offset/Fingerprint,
-// since a stale offset (e.g. after a fingerprint reset) would strand finalize on a replaced blob.
-func (r *pollingReceiver) trackNeverReadFailure(blob *azureblob.BlobInfo, cause error) {
+// trackNeverReadFailure gives a blob whose latest content has no complete read a fresh never-read entry,
+// so its drop is logged if it ages out unread. Nothing of an earlier entry carries over: a stale offset
+// (e.g. after a fingerprint reset) would strand finalize on a replaced blob, and a kept Quarantined flag
+// would prune it silently at the quarantine horizon. A whole (gzip) read keeps the bytes it delivered
+// (sent), so a retry of the unchanged blob skips them.
+func (r *pollingReceiver) trackNeverReadFailure(blob *azureblob.BlobInfo, cause error, sent int) {
 	r.mut.Lock()
-	prog, _ := r.checkpoint.ProgressFor(blob.Name)
-	r.checkpoint.UpdateProgress(blob.Name, BlobProgress{
-		Quarantined:   prog.Quarantined,
-		LastModified:  blob.LastModified,
-		LastReadError: truncateError(cause),
-	})
+	entry := BlobProgress{LastModified: blob.LastModified, LastReadError: truncateError(cause)}
+	if sent > 0 && blob.ETag != "" { // without an ETag a retry cannot resume, so keep nothing
+		entry.WholeSent, entry.WholeETag = int64(sent), blob.ETag
+	}
+	r.checkpoint.UpdateProgress(blob.Name, entry)
 	r.mut.Unlock()
 	r.journalProgress(blob.Name)
 }
@@ -1380,7 +1408,8 @@ func (r *pollingReceiver) processBlobIncremental(ctx context.Context, blob *azur
 	head, needsReset, err := r.verifyResumeIdentity(ctx, blob.Name, offset, fingerprint)
 	if err != nil {
 		if azureblob.IsBlobNotFound(err) {
-			return false, nil // blob gone between listing and read; let it age out
+			r.dropDeletedBlob(blob.Name)
+			return false, nil
 		}
 		if !azureblob.IsRangeNotSatisfiable(err) {
 			if r.quarantineOnPermanentReadError(blob, err) {
@@ -1439,7 +1468,8 @@ func (r *pollingReceiver) processBlobIncremental(ctx context.Context, blob *azur
 		return cr.processed, nil
 	case errors.As(err, &readErr):
 		if azureblob.IsBlobNotFound(readErr.err) {
-			return cr.processed, nil // blob gone; let it age out
+			r.dropDeletedBlob(blob.Name)
+			return cr.processed, nil
 		}
 		if r.quarantineOnPermanentReadError(blob, readErr.err) {
 			return cr.processed, nil
@@ -1450,7 +1480,7 @@ func (r *pollingReceiver) processBlobIncremental(ctx context.Context, blob *azur
 	}
 	// A consume error: persist past any batches sent, flagged so the mtime gate re-reads the rest.
 	if cr.offset == 0 {
-		r.trackNeverReadFailure(blob, err)
+		r.trackNeverReadFailure(blob, err, 0)
 	} else {
 		save(false, truncateError(err))
 	}
@@ -1463,7 +1493,7 @@ func (r *pollingReceiver) processBlobIncremental(ctx context.Context, blob *azur
 func (r *pollingReceiver) saveFailedRead(blob *azureblob.BlobInfo, start int64, cr *chunkRead, cause error, save func(bool, string)) {
 	switch {
 	case cr.offset == 0:
-		r.trackNeverReadFailure(blob, cause)
+		r.trackNeverReadFailure(blob, cause, 0)
 	case cr.offset == start:
 		save(false, truncateError(cause))
 	}
@@ -1597,7 +1627,7 @@ func (r *pollingReceiver) committedFingerprint(offset int64, stored, head, commi
 }
 
 // errBlobDownloadTransient wraps a blob download failure so processBlobWholeTracked can
-// tell a retryable network error (leave untracked so a later poll retries) apart from a
+// tell a retryable network error (tracked as a read failure, retried each poll) apart from a
 // permanent content error (quarantine, or it re-errors every poll forever).
 var errBlobDownloadTransient = errors.New("blob download failed")
 
@@ -1617,9 +1647,16 @@ func (r *pollingReceiver) processBlobWholeTracked(ctx context.Context, blob *azu
 	}
 	res := blobconsume.BatchResult{Sent: from}
 	content, err := r.readBlob(ctx, blob, ifMatch)
+	if azureblob.IsBlobNotFound(err) {
+		r.dropDeletedBlob(blob.Name)
+		return false, nil
+	}
 	if errors.Is(err, azureblob.ErrBlobChanged) {
-		// Only a resumed read gets here. Keep its entry, whose ETag no longer matches: the
-		// next poll reads the new content in full, and the stale listing's mtime isn't saved.
+		// Only a resumed read gets here. The rewrite is newer than the listing, so date the fresh entry
+		// now rather than let the stale mtime age it out; the next poll reads the new content in full.
+		rewritten := *blob
+		rewritten.LastModified = r.now()
+		r.trackNeverReadFailure(&rewritten, err, 0)
 		return false, err
 	}
 	if err == nil {
@@ -1628,7 +1665,7 @@ func (r *pollingReceiver) processBlobWholeTracked(ctx context.Context, blob *azu
 	if err != nil {
 		// Transient (download/downstream): retried next poll, resuming after any delivered batches.
 		if errors.Is(err, errBlobDownloadTransient) || errors.Is(err, blobconsume.ErrDownstream) {
-			r.trackFailedWholeRead(blob, err, res.Sent)
+			r.trackNeverReadFailure(blob, err, res.Sent)
 			return false, err
 		}
 		// A permanent content error would re-error every poll; quarantine it (tracked, ignored
@@ -1647,28 +1684,6 @@ func (r *pollingReceiver) processBlobWholeTracked(ctx context.Context, blob *azu
 	// parse is read and recorded consumed, but counting it processed would inflate total_processed
 	// and suppress the poll-summary "nothing parsed" warn.
 	return res.Emitted > 0, nil
-}
-
-// trackFailedWholeRead saves the bytes a failed whole read delivered (sent) for an unchanged-blob retry to
-// skip. A never-read blob gets a LastReadError entry so it is retried; an earlier read's entry is kept so the
-// rewrite's changed mtime still re-reads it.
-func (r *pollingReceiver) trackFailedWholeRead(blob *azureblob.BlobInfo, cause error, sent int) {
-	r.mut.Lock()
-	entry, _ := r.checkpoint.ProgressFor(blob.Name)
-	if entry.Offset == 0 {
-		entry = BlobProgress{
-			Quarantined:   entry.Quarantined,
-			LastModified:  blob.LastModified,
-			LastReadError: truncateError(cause),
-		}
-	}
-	entry.WholeSent, entry.WholeETag = 0, ""
-	if sent > 0 && blob.ETag != "" { // without an ETag a retry cannot resume, so keep nothing
-		entry.WholeSent, entry.WholeETag = int64(sent), blob.ETag
-	}
-	r.checkpoint.UpdateProgress(blob.Name, entry)
-	r.mut.Unlock()
-	r.journalProgress(blob.Name)
 }
 
 // processBlob downloads and decompresses the blob (readBlob) and passes it to the consumer. It
@@ -1999,7 +2014,7 @@ func (r *pollingReceiver) finalizeAgedBlobs(ctx context.Context, aged map[string
 	}
 	for name, prog := range aged {
 		// A never-read blob: log the drop and reason so it is not dropped silently, and skip the
-		// flush/delete (nothing was read; don't delete unread data).
+		// flush/delete/seal (don't delete or skip unread data).
 		if neverRead(prog) {
 			r.logger.Error("Dropping blob that aged out without a complete read; records not delivered before its last failure were not ingested",
 				zap.String("blob", name), zap.String("last_error", prog.LastReadError))
@@ -2021,6 +2036,10 @@ func (r *pollingReceiver) finalizeAgedBlobs(ctx context.Context, aged map[string
 			prog.Offset = newOffset
 			prog.Fingerprint = newFingerprint
 			prog.LastReadError, prog.ReadInProgress = "", false // finalize, not the mtime gate, owns retries from here
+			if errors.Is(err, errSealedBlobGone) {
+				r.dropDeletedBlob(name)
+				continue
+			}
 			if errors.Is(err, errSealedBlobUnparseable) {
 				// The residue past the last record didn't parse. Keep the blob (skip the delete)
 				// and quarantine its entry so it is ignored until a later LastModified revives it.
@@ -2057,7 +2076,8 @@ func (r *pollingReceiver) finalizeAgedBlobs(ctx context.Context, aged map[string
 	}
 }
 
-// neverRead reports an entry whose every read failed (offset 0 with an error).
+// neverRead reports an entry whose latest content has no complete read (offset 0 with an error). A gzip
+// retry may already have delivered WholeSent bytes of it.
 func neverRead(prog BlobProgress) bool {
 	return prog.Offset == 0 && prog.LastReadError != ""
 }
@@ -2090,9 +2110,9 @@ func (r *pollingReceiver) retrackOrQuarantine(name string, prog BlobProgress, ph
 // should resume from (old offset plus bytes emitted, or 0 on a replaced blob) plus the
 // fingerprint to store (unchanged, or re-established from the replacement) so a failed delete
 // retry does not re-emit the tail. It reads in chunks and saves the entry after each one, so a
-// crash mid-flush resumes past what was sent. A read at/past the end (invalid range) or of a vanished blob
-// (not found) means nothing to flush, not an error, so the aged-blob retry path doesn't loop
-// on it forever.
+// crash mid-flush resumes past what was sent. A read at/past the end (invalid range) means
+// nothing to flush, and a vanished blob returns errSealedBlobGone, so the aged-blob retry path
+// doesn't loop on either.
 func (r *pollingReceiver) flushSealedBlob(ctx context.Context, name string, prog BlobProgress) (int64, []byte, error) {
 	offset := prog.Offset
 	fingerprint := prog.Fingerprint
@@ -2104,8 +2124,11 @@ func (r *pollingReceiver) flushSealedBlob(ctx context.Context, name string, prog
 	// assume_append_only skips the identity read and resumes at the stored offset.
 	head, needsReset, err := r.verifyResumeIdentity(ctx, name, offset, fingerprint)
 	if err != nil {
-		if azureblob.IsRangeNotSatisfiable(err) || azureblob.IsBlobNotFound(err) {
-			return offset, fingerprint, nil // now empty (416 on the byte-0 head read), or gone: nothing to flush
+		if azureblob.IsRangeNotSatisfiable(err) {
+			return offset, fingerprint, nil // now empty (416 on the byte-0 head read): nothing to flush
+		}
+		if azureblob.IsBlobNotFound(err) {
+			return offset, fingerprint, errSealedBlobGone
 		}
 		return offset, fingerprint, fmt.Errorf("fingerprint read: %w", err)
 	}
@@ -2144,7 +2167,7 @@ func (r *pollingReceiver) flushSealedBlob(ctx context.Context, name string, prog
 		return cr.offset, fingerprint, fmt.Errorf("seal flush: %w", err)
 	case errors.As(err, &readErr):
 		if azureblob.IsBlobNotFound(readErr.err) {
-			return cr.offset, fingerprint, nil // blob already gone: nothing left to flush
+			return cr.offset, fingerprint, errSealedBlobGone
 		}
 		return cr.offset, fingerprint, fmt.Errorf("download tail: %w", readErr.err)
 	default: // a consume failure is plain (non-permanent), so retrackOrQuarantine retries it
@@ -2192,6 +2215,9 @@ func (r *pollingReceiver) flushSealedBlob(ctx context.Context, name string, prog
 // parsed (a records-json residue that is not a clean seal, or a truncated final json line),
 // so it must be kept rather than deleted.
 var errSealedBlobUnparseable = errors.New("sealed blob content did not parse")
+
+// errSealedBlobGone reports that a sealed blob was deleted before or during its flush.
+var errSealedBlobGone = errors.New("sealed blob deleted")
 
 // validSealTail reports whether the tail past the sealed offset of a records-json blob
 // is well-formed. At blob start (atStart) the tail is a whole document. On a resumed
