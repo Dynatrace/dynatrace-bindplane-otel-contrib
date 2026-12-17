@@ -68,6 +68,8 @@ func (n *NDJSONLogsConsumer) ConsumeBatchesFrom(ctx context.Context, entityConte
 
 		var parsed map[string]any
 		if err := json.Unmarshal(line, &parsed); err != nil {
+			// line_number counts from the start of entityContent: on a chunked or incremental read
+			// that is the read offset, not the blob start.
 			n.logger.Warn("Skipping malformed JSON line",
 				zap.Int("line_number", i+1),
 				zap.Error(err))

@@ -87,6 +87,8 @@ func (r *RecordsJSONLogsConsumer) ConsumeBatchesFrom(ctx context.Context, entity
 		}
 		var rec map[string]any
 		if uerr := json.Unmarshal(raw, &rec); uerr != nil {
+			// record_index counts from the start of entityContent: on a chunked or incremental read that
+			// is the read offset, not the blob start.
 			r.logger.Warn("Skipping record, failed to decode", zap.Int("record_index", i), zap.Error(uerr))
 			skipped++
 			b.skip(end)

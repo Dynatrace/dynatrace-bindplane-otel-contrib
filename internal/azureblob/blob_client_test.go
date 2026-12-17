@@ -282,6 +282,21 @@ func TestDownloadBlobRange(t *testing.T) {
 		require.Equal(t, int64(256), gotCount)
 	})
 
+	t.Run("a ranged read without Content-Range reports the size unknown", func(t *testing.T) {
+		mockClient := &mockAzureClient{}
+		client := &AzureClient{azClient: mockClient, logger: zap.NewNop()}
+
+		resp := azblob.DownloadStreamResponse{}
+		resp.Body = io.NopCloser(bytes.NewReader([]byte("head")))
+		n := int64(4)
+		resp.ContentLength = &n
+		mockClient.On("DownloadStream", mock.Anything, container, blobPath, mock.Anything).Return(resp, nil)
+
+		_, total, err := client.DownloadBlobRange(ctx, container, blobPath, 0, 4)
+		require.NoError(t, err)
+		require.Equal(t, int64(-1), total, "Content-Length is the range length, not the blob size")
+	})
+
 	t.Run("download error", func(t *testing.T) {
 		mockClient := &mockAzureClient{}
 		client := &AzureClient{azClient: mockClient, logger: zap.NewNop()}
@@ -303,18 +318,21 @@ func TestBlobTotalSize(t *testing.T) {
 		name         string
 		contentRange *string
 		contentLen   *int64
+		ranged       bool
 		want         int64
 	}{
-		{"ranged read parses total after slash", s("bytes 0-511/2048"), i(512), 2048},
-		{"clamped short blob", s("bytes 0-99/100"), i(100), 100},
-		{"full read has no range, uses content length", nil, i(512), 512},
-		{"unparseable total falls back to content length", s("bytes */*"), i(512), 512},
-		{"unparseable total and no length is unknown", s("bytes */*"), nil, -1},
-		{"no headers is unknown", nil, nil, -1},
+		{"ranged read parses total after slash", s("bytes 0-511/2048"), i(512), true, 2048},
+		{"clamped short blob", s("bytes 0-99/100"), i(100), true, 100},
+		{"full read has no range, uses content length", nil, i(512), false, 512},
+		{"full read with unparseable total uses content length", s("bytes */*"), i(512), false, 512},
+		{"ranged read with unparseable total is unknown, not the range length", s("bytes */*"), i(512), true, -1},
+		{"ranged read without Content-Range is unknown, not the range length", nil, i(512), true, -1},
+		{"unparseable total and no length is unknown", s("bytes */*"), nil, false, -1},
+		{"no headers is unknown", nil, nil, false, -1},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			require.Equal(t, c.want, blobTotalSize(c.contentRange, c.contentLen))
+			require.Equal(t, c.want, blobTotalSize(c.contentRange, c.contentLen, c.ranged))
 		})
 	}
 }
