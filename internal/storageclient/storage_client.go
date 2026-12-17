@@ -40,6 +40,15 @@ type StorageClient interface {
 	Close(ctx context.Context) error
 }
 
+// Batcher is optionally implemented by a StorageClient that can batch operations and read raw values.
+type Batcher interface {
+	// Batch may or may not commit ops atomically; that is up to the underlying store.
+	Batch(ctx context.Context, ops ...*storage.Operation) error
+
+	// Get returns nil or empty for an absent key.
+	Get(ctx context.Context, key string) ([]byte, error)
+}
+
 // StorageData is an interface that can be used to marshal and unmarshal data to and from a storage client
 type StorageData interface {
 	// Marshal marshals the data to a byte slice
@@ -131,6 +140,16 @@ func (c *Storage) LoadStorageData(ctx context.Context, key string, data StorageD
 // DeleteStorageData deletes data for the passed in key.
 func (c *Storage) DeleteStorageData(ctx context.Context, key string) error {
 	return c.storageClient.Delete(ctx, key)
+}
+
+// Batch forwards ops to the underlying storage client's Batch.
+func (c *Storage) Batch(ctx context.Context, ops ...*storage.Operation) error {
+	return c.storageClient.Batch(ctx, ops...)
+}
+
+// Get returns key's raw value from the underlying storage client.
+func (c *Storage) Get(ctx context.Context, key string) ([]byte, error) {
+	return c.storageClient.Get(ctx, key)
 }
 
 // Close closes the storage client

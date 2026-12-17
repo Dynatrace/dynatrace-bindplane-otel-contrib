@@ -17,12 +17,10 @@ package blobconsume //import "github.com/dynatrace/dynatrace-bindplane-otel-cont
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"time"
 
 	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/pdata/pcommon"
-	"go.opentelemetry.io/collector/pdata/plog"
 )
 
 // LineTextLogsConsumer consumes raw text content and creates one log record per
@@ -31,47 +29,50 @@ import (
 // record) and mirrors NDJSON's line splitting without the JSON parsing.
 type LineTextLogsConsumer struct {
 	nextConsumer consumer.Logs
+	limits       batchLimits
 }
 
 // NewLineTextLogsConsumer creates a new line-oriented text logs consumer.
 func NewLineTextLogsConsumer(nextConsumer consumer.Logs) *LineTextLogsConsumer {
 	return &LineTextLogsConsumer{
 		nextConsumer: nextConsumer,
+		limits:       defaultBatchLimits(),
 	}
 }
 
 // Consume implements Consumer; it discards ConsumeCounted's record counts.
 func (r *LineTextLogsConsumer) Consume(ctx context.Context, entityContent []byte) error {
-	_, _, err := r.ConsumeCounted(ctx, entityContent)
+	_, _, err := consumeWhole(ctx, r, entityContent)
 	return err
 }
 
-// ConsumeCounted splits entityContent on newlines and emits one log record per non-empty
-// line. Empty or whitespace-only lines are skipped. Content with no non-empty line
-// produces no records and is not forwarded.
+// ConsumeCounted is ConsumeBatchesFrom from the start, reporting only the record counts.
 func (r *LineTextLogsConsumer) ConsumeCounted(ctx context.Context, entityContent []byte) (int, int, error) {
-	logs := plog.NewLogs()
-	scopeLogs := logs.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty()
-	logRecords := scopeLogs.LogRecords()
+	return consumeWhole(ctx, r, entityContent)
+}
 
+// ConsumeBatchesFrom implements BatchConsumer: it splits entityContent on newlines and emits one log record
+// per non-empty line in capped batches. Empty or whitespace-only lines are skipped and are not records.
+func (r *LineTextLogsConsumer) ConsumeBatchesFrom(ctx context.Context, entityContent []byte, from int) (BatchResult, error) {
+	b := newLogBatcher(r.nextConsumer, r.limits, "line text", from)
 	now := pcommon.NewTimestampFromTime(time.Now())
-	for _, line := range bytes.Split(entityContent, []byte("\n")) {
-		line = bytes.TrimSuffix(line, []byte("\r")) // drop the CR of a CRLF line ending
-		if len(bytes.TrimSpace(line)) == 0 {
-			continue
-		}
-		lr := logRecords.AppendEmpty()
-		lr.SetObservedTimestamp(now)
-		lr.Body().SetStr(string(line))
-	}
-
-	if logRecords.Len() == 0 {
-		return 0, 0, nil
-	}
 
 	// Every non-empty line becomes a record, so there is no malformed-drop on this path.
-	if err := r.nextConsumer.ConsumeLogs(ctx, logs); err != nil {
-		return logRecords.Len(), 0, fmt.Errorf("line text consume: %w: %w", ErrDownstream, err)
+	err := forEachLine(entityContent, func(_ int, line []byte, end int) error {
+		line = bytes.TrimSuffix(line, []byte("\r"))         // drop the CR of a CRLF line ending
+		if end <= from || len(bytes.TrimSpace(line)) == 0 { // delivered by an earlier call, or blank
+			return nil
+		}
+		lr, err := b.add(ctx, len(line), end)
+		if err != nil {
+			return err
+		}
+		lr.SetObservedTimestamp(now)
+		lr.Body().SetStr(string(line))
+		return nil
+	})
+	if err != nil {
+		return b.res, err
 	}
-	return logRecords.Len(), logRecords.Len(), nil
+	return b.finish(ctx, len(entityContent))
 }

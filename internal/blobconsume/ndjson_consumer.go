@@ -18,19 +18,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"time"
 
 	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/pdata/pcommon"
-	"go.opentelemetry.io/collector/pdata/plog"
 	"go.uber.org/zap"
 )
 
-// NDJSONLogsConsumer consumes newline-delimited JSON content and converts each line into a log record.
+// NDJSONLogsConsumer consumes newline-delimited JSON content and converts each line into a log
+// record, sent in capped batches.
 type NDJSONLogsConsumer struct {
 	nextConsumer consumer.Logs
 	logger       *zap.Logger
+	limits       batchLimits
 }
 
 // NewNDJSONLogsConsumer creates a new NDJSON logs consumer
@@ -38,68 +38,60 @@ func NewNDJSONLogsConsumer(nextConsumer consumer.Logs, logger *zap.Logger) *NDJS
 	return &NDJSONLogsConsumer{
 		nextConsumer: nextConsumer,
 		logger:       logger,
+		limits:       defaultBatchLimits(),
 	}
 }
 
 // Consume implements Consumer; it discards ConsumeCounted's record counts.
 func (n *NDJSONLogsConsumer) Consume(ctx context.Context, entityContent []byte) error {
-	_, _, err := n.ConsumeCounted(ctx, entityContent)
+	_, _, err := consumeWhole(ctx, n, entityContent)
 	return err
 }
 
-// ConsumeCounted splits entityContent by newlines, parses each line as JSON,
-// and sends the resulting log records to the next consumer.
+// ConsumeCounted is ConsumeBatchesFrom from the start, reporting only the record counts.
 func (n *NDJSONLogsConsumer) ConsumeCounted(ctx context.Context, entityContent []byte) (int, int, error) {
-	logs := plog.NewLogs()
-	resourceLogs := logs.ResourceLogs().AppendEmpty()
-	scopeLogs := resourceLogs.ScopeLogs().AppendEmpty()
-	logRecords := scopeLogs.LogRecords()
+	return consumeWhole(ctx, n, entityContent)
+}
 
+// ConsumeBatchesFrom implements BatchConsumer: it parses each non-empty line of entityContent as JSON and
+// sends the resulting log records in capped batches. Malformed lines are skipped and counted as consumed.
+func (n *NDJSONLogsConsumer) ConsumeBatchesFrom(ctx context.Context, entityContent []byte, from int) (BatchResult, error) {
+	b := newLogBatcher(n.nextConsumer, n.limits, "ndjson", from)
 	now := pcommon.NewTimestampFromTime(time.Now())
-	lines := bytes.Split(entityContent, []byte("\n"))
 	skipped := 0
-	attempted := 0
 
-	for i, line := range lines {
+	err := forEachLine(entityContent, func(i int, line []byte, end int) error {
 		line = bytes.TrimSpace(line)
-		if len(line) == 0 {
-			continue
+		if len(line) == 0 || end <= from { // blank, or delivered by an earlier call
+			return nil
 		}
-		attempted++
 
 		var parsed map[string]any
 		if err := json.Unmarshal(line, &parsed); err != nil {
+			// line_number counts from the start of entityContent: on a chunked or incremental read
+			// that is the read offset, not the blob start.
 			n.logger.Warn("Skipping malformed JSON line",
 				zap.Int("line_number", i+1),
 				zap.Error(err))
 			skipped++
-			continue
+			b.skip(end)
+			return nil
 		}
 
-		tempBody := pcommon.NewMap()
-		if err := tempBody.FromRaw(parsed); err != nil {
-			n.logger.Warn("Skipping line, failed to set body",
-				zap.Int("line_number", i+1),
-				zap.Error(err))
-			skipped++
-			continue
+		record, err := b.add(ctx, len(line), end)
+		if err != nil {
+			return err
 		}
-
-		record := logRecords.AppendEmpty()
 		record.SetObservedTimestamp(now)
-		tempBody.CopyTo(record.Body().SetEmptyMap())
-	}
+		_ = record.Body().SetEmptyMap().FromRaw(parsed) // json.Unmarshal yields only types FromRaw accepts
+		return nil
+	})
 
 	if skipped > 0 {
 		n.logger.Warn("Skipped malformed lines during NDJSON parsing", zap.Int("skipped_count", skipped))
 	}
-
-	if logRecords.Len() == 0 {
-		return attempted, 0, nil
+	if err != nil {
+		return b.res, err
 	}
-
-	if err := n.nextConsumer.ConsumeLogs(ctx, logs); err != nil {
-		return attempted, 0, fmt.Errorf("ndjson consume: %w: %w", ErrDownstream, err)
-	}
-	return attempted, logRecords.Len(), nil
+	return b.finish(ctx, len(entityContent))
 }

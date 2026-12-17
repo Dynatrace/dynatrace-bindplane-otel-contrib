@@ -41,11 +41,11 @@ func TestPollingReceiver_recordsConsumedEmittedMetrics(t *testing.T) {
 
 	sink := new(consumertest.LogsSink)
 	r := &pollingReceiver{
-		logger:   zap.NewNop(),
-		cfg:      &Config{Container: "c", BlobFormat: BlobFormatJSON, EnableIncrementalRead: true},
-		consumer: blobconsume.NewNDJSONLogsConsumer(sink, zap.NewNop()),
-		mut:      &sync.Mutex{}, wg: &sync.WaitGroup{},
+		logger: zap.NewNop(),
+		cfg:    &Config{Container: "c", BlobFormat: BlobFormatJSON, EnableIncrementalRead: true},
+		mut:    &sync.Mutex{}, wg: &sync.WaitGroup{},
 	}
+	r.withConsumer(blobconsume.NewNDJSONLogsConsumer(sink, zap.NewNop()))
 	require.NoError(t, r.initTelemetry(tt.NewTelemetrySettings()))
 
 	_, err := r.consume(context.Background(), []byte("{\"a\":1}\nnot json\n"))
@@ -69,11 +69,11 @@ func TestPollingReceiver_recordsConsumedNotInflatedOnRetry(t *testing.T) {
 
 	sink := &failOnceLogsConsumer{}
 	r := &pollingReceiver{
-		logger:   zap.NewNop(),
-		cfg:      &Config{Container: "c", BlobFormat: BlobFormatJSON, EnableIncrementalRead: true},
-		consumer: blobconsume.NewNDJSONLogsConsumer(sink, zap.NewNop()),
-		mut:      &sync.Mutex{}, wg: &sync.WaitGroup{},
+		logger: zap.NewNop(),
+		cfg:    &Config{Container: "c", BlobFormat: BlobFormatJSON, EnableIncrementalRead: true},
+		mut:    &sync.Mutex{}, wg: &sync.WaitGroup{},
 	}
+	r.withConsumer(blobconsume.NewNDJSONLogsConsumer(sink, zap.NewNop()))
 	require.NoError(t, r.initTelemetry(tt.NewTelemetrySettings()))
 
 	content := []byte("{\"a\":1}\n{\"b\":2}\n")

@@ -51,10 +51,20 @@ type BlobProgress struct {
 	// than re-reading from the start; like Quarantined it is not re-flushed and prunes at the horizon.
 	Sealed bool `json:"sealed,omitempty"`
 
-	// LastReadError (with Offset 0) marks a blob every read/consume attempt has failed, keeping the
-	// otherwise-untracked blob visible so its drop is logged with this reason if it ages out still
-	// never read. A successful read overwrites the entry, clearing it.
+	// LastReadError, when set, makes the mtime gate re-read the blob every poll. An incremental entry at
+	// Offset > 0 resumes from there. At Offset 0 the latest content was never completely read, so an
+	// age-out drops the entry with this reason and skips the flush/delete. Every later progress save but a
+	// failed read's clears it.
 	LastReadError string `json:"last_read_error,omitempty"`
+
+	// ReadInProgress marks an entry saved mid-read (at any offset), so the mtime gate resumes the read.
+	// Each mid-read save, a mid-read shrink's included, sets it. Every other save clears it.
+	ReadInProgress bool `json:"read_in_progress,omitempty"`
+
+	// WholeSent is the decompressed bytes a failed whole (gzip) read delivered, and WholeETag the
+	// blob's ETag then; only a retry with the same non-empty ETag resumes after WholeSent.
+	WholeSent int64  `json:"whole_sent,omitempty"`
+	WholeETag string `json:"whole_etag,omitempty"`
 }
 
 // PollingCheckPoint extends the basic checkpoint to include lastPollTime for continuous polling
@@ -72,6 +82,20 @@ type PollingCheckPoint struct {
 	// guards against a replaced blob resuming at a stale offset. Entries are
 	// pruned once a blob ages out of the revisit horizon.
 	Progress map[string]BlobProgress `json:"progress"`
+
+	// JournalEpoch names the per-blob journal entries written since this checkpoint was saved;
+	// they are newer than Progress and replayed over it on load.
+	JournalEpoch uint64 `json:"journal_epoch,omitempty"`
+
+	// StaleJournalEpochs lists retired epochs whose entries are purged after the next save.
+	StaleJournalEpochs []StaleJournalEpoch `json:"stale_journal_epochs,omitempty"`
+}
+
+// StaleJournalEpoch is a retired journal epoch awaiting purge.
+type StaleJournalEpoch struct {
+	Epoch uint64 `json:"epoch"`
+	// Seq is how many entry numbers the epoch is known to have used; 0 when unknown.
+	Seq uint64 `json:"seq,omitempty"`
 }
 
 // PollingCheckPoint implements the StorageData interface
@@ -105,6 +129,11 @@ func (c *PollingCheckPoint) UpdateProgress(blobName string, p BlobProgress) {
 		c.Progress = make(map[string]BlobProgress)
 	}
 	c.Progress[blobName] = p
+}
+
+// RemoveProgress drops the named blob's entry.
+func (c *PollingCheckPoint) RemoveProgress(blobName string) {
+	delete(c.Progress, blobName)
 }
 
 // AgedOutProgress removes entries whose LastModified is before cutoff (aged out of the revisit

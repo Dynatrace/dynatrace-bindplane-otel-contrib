@@ -17,12 +17,14 @@ package azureblob //import "github.com/dynatrace/dynatrace-bindplane-otel-contri
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
@@ -65,17 +67,22 @@ func IsPermanentError(err error) bool {
 		// Missing/misnamed container: a per-blob read can't create it, so it can never succeed
 		// (near-unreachable per-blob since listing fails first, but classified here so it
 		// quarantines rather than retrying every poll if it ever does surface). A missing blob
-		// (ResourceNotFound) is handled as not-found, not permanent, so it ages out silently.
+		// (ResourceNotFound) is handled as not-found, not permanent: its entry is dropped.
 		bloberror.ContainerNotFound,
 		bloberror.InvalidResourceName,
 	)
 }
+
+// ErrBlobChanged reports that a conditional read found the blob rewritten since its ETag was listed.
+var ErrBlobChanged = errors.New("blob changed since it was listed")
 
 // BlobInfo contains the necessary info to process a blob
 type BlobInfo struct {
 	Name         string
 	Size         int64
 	LastModified time.Time
+	// ETag changes on every write; empty when the listing returned none.
+	ETag string
 }
 
 // BlobClient provides a client for Blob operations
@@ -89,15 +96,18 @@ type BlobClient interface {
 	// DownloadBlobStream downloads the full current contents of the blob and
 	// returns them. Unlike DownloadBlob it does not require a pre-sized buffer,
 	// so it is safe for blobs whose listed size is stale (e.g. Azure flow-log
-	// blobs that are grown in place all hour via PutBlock).
-	DownloadBlobStream(ctx context.Context, container, blobPath string) ([]byte, error)
+	// blobs that are grown in place all hour via PutBlock). A non-empty etag
+	// makes the read conditional: if the blob no longer has that ETag the read
+	// fails with ErrBlobChanged instead of returning the new contents.
+	DownloadBlobStream(ctx context.Context, container, blobPath, etag string) ([]byte, error)
 
 	// DownloadBlobRange downloads count bytes of the blob starting at the given
 	// byte offset and returns them. A count of 0 reads from the offset to the
 	// blob's current end. It is used for incremental reads of append-growable
-	// blobs (offset>0, count 0) and for reading a leading fingerprint (offset 0,
-	// count N). total is the blob's full current size (-1 if unknown), which the
-	// identity read uses to spot a replacement shorter than the stored offset.
+	// blobs in bounded chunks (offset, count = chunk size) and for reading a
+	// leading fingerprint (offset 0, count N). total is the blob's full current
+	// size (-1 if unknown), which bounds the chunked read and lets the identity
+	// read spot a replacement shorter than the stored offset.
 	DownloadBlobRange(ctx context.Context, container, blobPath string, offset, count int64) (data []byte, total int64, err error)
 
 	// DeleteBlob deletes the blob in the specified container
@@ -213,6 +223,9 @@ func (a *AzureClient) StreamBlobs(ctx context.Context, container string, prefix 
 				Size:         *blob.Properties.ContentLength,
 				LastModified: lastModified,
 			}
+			if blob.Properties.ETag != nil {
+				info.ETag = string(*blob.Properties.ETag)
+			}
 			batch = append(batch, info)
 			if len(batch) == int(a.batchSize) {
 				select {
@@ -245,19 +258,31 @@ func (a *AzureClient) DownloadBlob(ctx context.Context, container, blobPath stri
 	return bytesDownloaded, nil
 }
 
-// DownloadBlobStream reads the whole blob via DownloadBlobRange(offset 0, count 0). See the
-// interface method for why the stale-listed-size case needs it.
-func (a *AzureClient) DownloadBlobStream(ctx context.Context, container, blobPath string) ([]byte, error) {
-	data, _, err := a.DownloadBlobRange(ctx, container, blobPath, 0, 0)
+// DownloadBlobStream reads the whole blob, with If-Match when etag is set. See the interface method
+// for why the stale-listed-size case needs it.
+func (a *AzureClient) DownloadBlobStream(ctx context.Context, container, blobPath, etag string) ([]byte, error) {
+	opts := &azblob.DownloadStreamOptions{}
+	if etag != "" {
+		ifMatch := azcore.ETag(etag)
+		opts.AccessConditions = &blob.AccessConditions{ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfMatch: &ifMatch}}
+	}
+	data, _, err := a.download(ctx, container, blobPath, opts)
+	if bloberror.HasCode(err, bloberror.ConditionNotMet) {
+		return nil, fmt.Errorf("%w: %w", ErrBlobChanged, err)
+	}
 	return data, err
 }
 
 // DownloadBlobRange reads count bytes from offset (count 0 reads to the blob's end). See the
 // interface method for the delta and fingerprint use cases and what total reports.
 func (a *AzureClient) DownloadBlobRange(ctx context.Context, container, blobPath string, offset, count int64) (data []byte, total int64, err error) {
-	opts := &azblob.DownloadStreamOptions{
+	return a.download(ctx, container, blobPath, &azblob.DownloadStreamOptions{
 		Range: blob.HTTPRange{Offset: offset, Count: count},
-	}
+	})
+}
+
+// download runs one DownloadStream and returns the body and the blob's total size.
+func (a *AzureClient) download(ctx context.Context, container, blobPath string, opts *azblob.DownloadStreamOptions) (data []byte, total int64, err error) {
 	resp, err := a.azClient.DownloadStream(ctx, container, blobPath, opts)
 	if err != nil {
 		return nil, 0, fmt.Errorf("download stream: %w", err)
@@ -268,12 +293,13 @@ func (a *AzureClient) DownloadBlobRange(ctx context.Context, container, blobPath
 	if err != nil {
 		return nil, 0, fmt.Errorf("read blob stream: %w", err)
 	}
-	return data, blobTotalSize(resp.ContentRange, resp.ContentLength), nil
+	return data, blobTotalSize(resp.ContentRange, resp.ContentLength, opts.Range.Offset != 0 || opts.Range.Count != 0), nil
 }
 
-// blobTotalSize returns the blob's full size (not the returned byte count): a ranged read's
-// "Content-Range: bytes a-b/total", else a full read's Content-Length, else -1 for unknown.
-func blobTotalSize(contentRange *string, contentLength *int64) int64 {
+// blobTotalSize returns the blob's full size (not the returned byte count): the total of
+// "Content-Range: bytes a-b/total", else a full read's Content-Length, else -1 for unknown. A ranged
+// read's Content-Length is only the range's length, so it never stands in for the total.
+func blobTotalSize(contentRange *string, contentLength *int64, ranged bool) int64 {
 	if contentRange != nil {
 		if slash := strings.LastIndex(*contentRange, "/"); slash >= 0 {
 			if total, err := strconv.ParseInt(strings.TrimSpace((*contentRange)[slash+1:]), 10, 64); err == nil {
@@ -281,7 +307,7 @@ func blobTotalSize(contentRange *string, contentLength *int64) int64 {
 			}
 		}
 	}
-	if contentLength != nil {
+	if contentLength != nil && !ranged {
 		return *contentLength
 	}
 	return -1
