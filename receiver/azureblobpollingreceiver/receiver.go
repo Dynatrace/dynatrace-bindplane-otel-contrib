@@ -788,8 +788,7 @@ func (r *pollingReceiver) shouldParseBlob(blob *azureblob.BlobInfo, blobTime tim
 		if !ok {
 			return true
 		}
-		// A never-read blob keeps retrying every poll (including a static-mtime gzip) rather than
-		// being skipped by the mtime gate, until it succeeds or ages out.
+		// A failed read (never-read, or a partial send) retries every poll despite an unchanged mtime until it succeeds or ages out.
 		if prog.LastReadError != "" {
 			return true
 		}
@@ -914,7 +913,11 @@ func (r *pollingReceiver) processBlobGoRoutine(ctx context.Context, blob *azureb
 		_, err = r.processBlob(ctx, blob)
 	}
 	if err != nil {
-		if !errors.Is(err, context.Canceled) {
+		switch {
+		case errors.Is(err, context.Canceled):
+		case errors.Is(err, azureblob.ErrBlobChanged):
+			r.logger.Warn("Blob changed while being read; the next poll reads it again", zap.String("blob", blob.Name), zap.Error(err))
+		default:
 			r.logger.Error("Error consuming blob", zap.String("blob", blob.Name), zap.Error(err))
 		}
 		return
@@ -990,24 +993,20 @@ func (r *pollingReceiver) fpSize() int {
 	return defaultFingerprintSize
 }
 
-// consumeDelta emits the complete records/lines in delta and reports the bytes consumed (to
-// advance the offset) plus whether any real record was emitted. emitted is false when the delta
-// yields no complete record (a records-json delta that frames nothing yet, or a whitespace-only
-// line), so the poll summary excludes those no-ops. On a consume (emit) error the byte count is 0
-// BY CONTRACT: nothing was delivered, so the caller must not advance past these bytes, which are
-// re-read next poll. Do not "fix" this to return the parsed count; a caller that advanced on it
-// would skip un-emitted records (permanent loss).
+// consumeDelta emits delta's complete records in bounded batches, returning the delta bytes delivered
+// and whether a real record was emitted. On error the count covers only the batches already sent;
+// never return the parsed count there, or the caller skips unsent records (permanent loss).
 func (r *pollingReceiver) consumeDelta(ctx context.Context, delta []byte, atStart bool) (int, bool, error) {
 	if r.cfg.BlobFormat == BlobFormatRecordsJSON {
 		reframed, bytesConsumed := blobconsume.SplitRecordsJSONDelta(delta, atStart)
 		if reframed == nil {
 			return bytesConsumed, false, nil
 		}
-		emitted, err := r.consume(ctx, reframed)
-		if err != nil {
-			return 0, false, err // the consumer already tags this "records-json consume: ..."
+		res, err := r.consumeBatches(ctx, reframed, 0)
+		if err != nil { // unwrapped: the consumer's error already names the format
+			return blobconsume.ReframedToDeltaOffset(reframed, bytesConsumed, res.Sent), res.Emitted > 0, err
 		}
-		return bytesConsumed, emitted > 0, nil
+		return bytesConsumed, res.Emitted > 0, nil
 	}
 
 	// json (NDJSON) and text are newline-delimited; consume only up to the last
@@ -1016,27 +1015,56 @@ func (r *pollingReceiver) consumeDelta(ctx context.Context, delta []byte, atStar
 	if bytesConsumed == 0 {
 		return 0, false, nil
 	}
-	emitted, err := r.consume(ctx, complete)
+	res, err := r.consumeBatches(ctx, complete, 0)
 	if err != nil {
-		return 0, false, err
+		return res.Sent, res.Emitted > 0, err // complete is a prefix of delta, so Sent is a delta offset
 	}
-	return bytesConsumed, emitted > 0, nil
+	return bytesConsumed, res.Emitted > 0, nil
 }
 
-// consume forwards content to the consumer and records consumed/emitted counts to telemetry
-// (attributed by blob_format), returning the emitted count so callers can tell a real emission
-// from a no-op. telemetryBuilder is nil in unit tests, where recording is skipped.
-//
-// Recording only on success (err==nil): a failed read leaves the offset unadvanced and re-reads
-// the same bytes next poll, so counting the failure would re-count on every retry and open a false
-// "dropped" gap. Genuine malformed drops still count (they return err==nil with emitted<consumed).
+// batcher returns consumer as a BatchConsumer for the formats that batch (json, per-line text,
+// records-json), or nil for the rest.
+func (r *pollingReceiver) batcher() blobconsume.BatchConsumer {
+	b, _ := r.consumer.(blobconsume.BatchConsumer)
+	return b
+}
+
+// consumeBatches sends content past from (an earlier call's delivered prefix) in bounded batches, counting
+// delivered batches even on error, so a resumed retry never re-counts them. A format that doesn't batch errors.
+func (r *pollingReceiver) consumeBatches(ctx context.Context, content []byte, from int) (blobconsume.BatchResult, error) {
+	b := r.batcher()
+	if b == nil {
+		return blobconsume.BatchResult{}, fmt.Errorf("blob format %q does not batch", r.cfg.BlobFormat)
+	}
+	res, err := b.ConsumeBatchesFrom(ctx, content, from)
+	if res.Consumed > 0 {
+		r.recordCounts(ctx, res.Consumed, res.Emitted)
+	}
+	return res, err
+}
+
+// consume sends a whole blob on the legacy (untracked) path and returns the records emitted. Delivered batches
+// count even on error. A single-call consumer (otlp, whole-blob text) sends nothing on error, and its counts then
+// include the unsent records, so they are recorded only on success.
 func (r *pollingReceiver) consume(ctx context.Context, content []byte) (int, error) {
+	if r.batcher() != nil {
+		res, err := r.consumeBatches(ctx, content, 0)
+		return res.Emitted, err
+	}
 	consumed, emitted, err := r.consumer.ConsumeCounted(ctx, content)
-	if err == nil && r.telemetryBuilder != nil {
-		r.telemetryBuilder.AzureblobpollingRecordsConsumed.Add(ctx, int64(consumed), r.recordAttrs)
-		r.telemetryBuilder.AzureblobpollingRecordsEmitted.Add(ctx, int64(emitted), r.recordAttrs)
+	if err == nil {
+		r.recordCounts(ctx, consumed, emitted)
 	}
 	return emitted, err
+}
+
+// recordCounts adds to the consumed/emitted record counters; a nil telemetryBuilder (unit tests) skips it.
+func (r *pollingReceiver) recordCounts(ctx context.Context, consumed, emitted int) {
+	if r.telemetryBuilder == nil {
+		return
+	}
+	r.telemetryBuilder.AzureblobpollingRecordsConsumed.Add(ctx, int64(consumed), r.recordAttrs)
+	r.telemetryBuilder.AzureblobpollingRecordsEmitted.Add(ctx, int64(emitted), r.recordAttrs)
 }
 
 // blobFormatAttr is the blob_format value recorded on the record counters; the empty default
@@ -1362,9 +1390,20 @@ func (r *pollingReceiver) processBlobIncremental(ctx context.Context, blob *azur
 
 	bytesConsumed, emitted, err := r.consumeDelta(ctx, delta, offset == 0)
 	if err != nil {
-		if offset == 0 {
-			r.trackNeverReadFailure(blob, err)
+		if bytesConsumed == 0 {
+			if offset == 0 {
+				r.trackNeverReadFailure(blob, err)
+			}
+			return false, err
 		}
+		// Some batches went out: persist past them, and set LastReadError so the mtime gate
+		// re-reads the unsent rest next poll even if the blob does not change.
+		r.saveProgress(blob.Name, BlobProgress{
+			Offset:        offset + int64(bytesConsumed),
+			Fingerprint:   r.committedFingerprint(offset, fingerprint, head, delta[:bytesConsumed]),
+			LastModified:  blob.LastModified,
+			LastReadError: truncateError(err),
+		})
 		return false, err
 	}
 
@@ -1382,30 +1421,32 @@ func (r *pollingReceiver) processBlobIncremental(ctx context.Context, blob *azur
 		return false, nil
 	}
 
-	newOffset := offset + int64(bytesConsumed)
-
-	// Fingerprint only the committed prefix [0,newOffset): never the tail the writer
-	// still rewrites (records-json footer / partial line), or a small blob's fingerprint
-	// would flip on every append and force a spurious re-read.
-	switch {
-	case offset == 0:
-		fingerprint = blobconsume.Fingerprint(delta[:bytesConsumed], r.fpSize())
-	case len(fingerprint) < r.fpSize() && len(head) > 0:
-		// Grow from the committed prefix head[:offset]+delta[:bytesConsumed] (not head[:newOffset],
-		// whose tail may be a stale footer); fall back to head when offset outruns the readable head.
-		committed := head
-		if offset <= int64(len(head)) {
-			committed = append(append([]byte{}, head[:offset]...), delta[:bytesConsumed]...)
-		}
-		fingerprint = blobconsume.Fingerprint(committed, r.fpSize())
-	}
-
 	r.saveProgress(blob.Name, BlobProgress{
-		Offset:       newOffset,
-		Fingerprint:  fingerprint,
+		Offset:       offset + int64(bytesConsumed),
+		Fingerprint:  r.committedFingerprint(offset, fingerprint, head, delta[:bytesConsumed]),
 		LastModified: blob.LastModified,
 	})
 	return emitted, nil
+}
+
+// committedFingerprint returns the fingerprint to store after consuming committed, the bytes just
+// read from offset. It covers only the committed prefix: never the tail the writer still rewrites
+// (records-json footer / partial line), or a small blob's fingerprint would flip on every append
+// and force a spurious re-read. stored is returned unchanged once it is full-size.
+func (r *pollingReceiver) committedFingerprint(offset int64, stored, head, committed []byte) []byte {
+	switch {
+	case offset == 0:
+		return blobconsume.Fingerprint(committed, r.fpSize())
+	case len(stored) < r.fpSize() && len(head) > 0:
+		// Grow from the committed prefix head[:offset]+committed (not head[:newOffset], whose tail
+		// may be a stale footer); fall back to head when offset outruns the readable head.
+		prefix := head
+		if offset <= int64(len(head)) {
+			prefix = append(append([]byte{}, head[:offset]...), committed...)
+		}
+		return blobconsume.Fingerprint(prefix, r.fpSize())
+	}
+	return stored
 }
 
 // errBlobDownloadTransient wraps a blob download failure so processBlobWholeTracked can
@@ -1417,19 +1458,30 @@ var errBlobDownloadTransient = errors.New("blob download failed")
 // append-growable config and records it consumed so the mtime gate skips it, re-reading only
 // when LastModified changes. Reports whether records were emitted.
 func (r *pollingReceiver) processBlobWholeTracked(ctx context.Context, blob *azureblob.BlobInfo) (bool, error) {
-	emitted, err := r.processBlob(ctx, blob)
+	r.mut.Lock()
+	prog, _ := r.checkpoint.ProgressFor(blob.Name)
+	r.mut.Unlock()
+	// Resume after an earlier failed read's delivered batches only when the ETag proves the blob unchanged
+	// (size and second-grained mtime cannot); without an ETag the whole blob is re-sent. A resumed read is
+	// conditional on that ETag, so a rewrite after listing fails it rather than being resumed into.
+	from, ifMatch := 0, ""
+	if prog.WholeSent > 0 && prog.WholeETag != "" && prog.WholeETag == blob.ETag {
+		from, ifMatch = int(prog.WholeSent), blob.ETag
+	}
+	res := blobconsume.BatchResult{Sent: from}
+	content, err := r.readBlob(ctx, blob, ifMatch)
+	if errors.Is(err, azureblob.ErrBlobChanged) {
+		// Only a resumed read gets here. Keep its entry, whose ETag no longer matches: the
+		// next poll reads the new content in full, and the stale listing's mtime isn't saved.
+		return false, err
+	}
+	if err == nil {
+		res, err = r.consumeBatches(ctx, content, from)
+	}
 	if err != nil {
-		// Transient (download/downstream): if the blob was never read successfully, track it as
-		// never-read so its drop is logged at age-out (the LastReadError bypass keeps retrying a
-		// static-mtime gzip). Don't clobber a prior successful entry (Offset>0): a rewritten blob
-		// that now fails keeps that entry and retries via its changed mtime.
+		// Transient (download/downstream): retried next poll, resuming after any delivered batches.
 		if errors.Is(err, errBlobDownloadTransient) || errors.Is(err, blobconsume.ErrDownstream) {
-			r.mut.Lock()
-			prog, existed := r.checkpoint.ProgressFor(blob.Name)
-			r.mut.Unlock()
-			if !existed || prog.Offset == 0 {
-				r.trackNeverReadFailure(blob, err)
-			}
+			r.trackFailedWholeRead(blob, err, res.Sent)
 			return false, err
 		}
 		// A permanent content error would re-error every poll; quarantine it (tracked, ignored
@@ -1447,16 +1499,51 @@ func (r *pollingReceiver) processBlobWholeTracked(ctx context.Context, blob *azu
 	// Report processed only when records were actually emitted. A blob whose lines all fail to
 	// parse is read and recorded consumed, but counting it processed would inflate total_processed
 	// and suppress the poll-summary "nothing parsed" warn.
-	return emitted > 0, nil
+	return res.Emitted > 0, nil
 }
 
-// processBlob does the following:
-// 1. Downloads the blob
-// 2. Decompresses the blob if applicable
-// 3. Passes the blob to the consumer
-// It returns the number of records emitted downstream so a caller can tell a real emission from a
+// trackFailedWholeRead saves the bytes a failed whole read delivered (sent) for an unchanged-blob retry to
+// skip. A never-read blob gets a LastReadError entry so it is retried; an earlier read's entry is kept so the
+// rewrite's changed mtime still re-reads it.
+func (r *pollingReceiver) trackFailedWholeRead(blob *azureblob.BlobInfo, cause error, sent int) {
+	r.mut.Lock()
+	entry, _ := r.checkpoint.ProgressFor(blob.Name)
+	if entry.Offset == 0 {
+		entry = BlobProgress{
+			Quarantined:   entry.Quarantined,
+			LastModified:  blob.LastModified,
+			LastReadError: truncateError(cause),
+		}
+	}
+	entry.WholeSent, entry.WholeETag = 0, ""
+	if sent > 0 && blob.ETag != "" { // without an ETag a retry cannot resume, so keep nothing
+		entry.WholeSent, entry.WholeETag = int64(sent), blob.ETag
+	}
+	r.checkpoint.UpdateProgress(blob.Name, entry)
+	r.mut.Unlock()
+	r.journalProgress(blob.Name)
+}
+
+// processBlob downloads and decompresses the blob (readBlob) and passes it to the consumer. It
+// returns the number of records emitted downstream so a caller can tell a real emission from a
 // zero-record read (e.g. a whole blob whose lines all fail to parse).
 func (r *pollingReceiver) processBlob(ctx context.Context, blob *azureblob.BlobInfo) (int, error) {
+	blobBuffer, err := r.readBlob(ctx, blob, "")
+	if err != nil {
+		return 0, err
+	}
+	// The legacy path keeps no per-blob progress, so retrying a read that failed partway re-sends
+	// its delivered batches (at-least-once).
+	emitted, err := r.consume(ctx, blobBuffer)
+	if err != nil {
+		return 0, err // unwrapped: the consumer's error already names the format
+	}
+	return emitted, nil
+}
+
+// readBlob downloads the blob and decompresses it if applicable. A non-empty etag makes a streamed read
+// fail with azureblob.ErrBlobChanged if the blob was rewritten since it was listed.
+func (r *pollingReceiver) readBlob(ctx context.Context, blob *azureblob.BlobInfo, etag string) ([]byte, error) {
 	var blobBuffer []byte
 	var err error
 	// otlp blobs are written once, so their listed size is accurate: use the SDK's
@@ -1469,18 +1556,18 @@ func (r *pollingReceiver) processBlob(ctx context.Context, blob *azureblob.BlobI
 		if derr != nil {
 			// Plain error: otlp is not tracked, so nothing classifies it (the append-growable
 			// branch below wraps errBlobDownloadTransient, which processBlobWholeTracked keys on).
-			return 0, fmt.Errorf("download: %w", derr)
+			return nil, fmt.Errorf("download: %w", derr)
 		}
 		blobBuffer = buf[:n]
 	} else {
-		blobBuffer, err = r.azureClient.DownloadBlobStream(ctx, r.cfg.Container, blob.Name)
+		blobBuffer, err = r.azureClient.DownloadBlobStream(ctx, r.cfg.Container, blob.Name, etag)
 		if err != nil {
 			// A permanent read failure (auth/config, e.g. 403) re-errors every poll, so return it
 			// unwrapped and let processBlobWholeTracked quarantine it, as the incremental path does.
 			if azureblob.IsPermanentError(err) {
-				return 0, fmt.Errorf("download: %w", err)
+				return nil, fmt.Errorf("download: %w", err)
 			}
-			return 0, fmt.Errorf("%w: %w", errBlobDownloadTransient, err)
+			return nil, fmt.Errorf("%w: %w", errBlobDownloadTransient, err)
 		}
 	}
 
@@ -1490,7 +1577,7 @@ func (r *pollingReceiver) processBlob(ctx context.Context, blob *azureblob.BlobI
 	case ".gz":
 		blobBuffer, err = blobconsume.GzipDecompress(blobBuffer)
 		if err != nil {
-			return 0, fmt.Errorf("gzip: %w", err)
+			return nil, fmt.Errorf("gzip: %w", err)
 		}
 	case ".json":
 		// Uncompressed; nothing to decompress.
@@ -1498,15 +1585,11 @@ func (r *pollingReceiver) processBlob(ctx context.Context, blob *azureblob.BlobI
 		// The text format is content-agnostic, so accept any extension (as the per-line
 		// text path does); the structured formats still require .json/.gz.
 		if r.cfg.BlobFormat != BlobFormatText {
-			return 0, fmt.Errorf("unsupported file type: %s", ext)
+			return nil, fmt.Errorf("unsupported file type: %s", ext)
 		}
 	}
 
-	emitted, err := r.consume(ctx, blobBuffer)
-	if err != nil {
-		return 0, err // the consumer already tags this "<format> consume: ..."
-	}
-	return emitted, nil
+	return blobBuffer, nil
 }
 
 // checkpointStorageKey the key used for storing the checkpoint
@@ -1747,7 +1830,7 @@ func (r *pollingReceiver) finalizeAgedBlobs(ctx context.Context, aged map[string
 		// A never-read blob (offset 0, only failures): log the drop and reason so it is not
 		// dropped silently, and skip the flush/delete (nothing was read; don't delete unread data).
 		if prog.LastReadError != "" && prog.Offset == 0 {
-			r.logger.Warn("Dropping blob that aged out without a successful read; its records were not ingested",
+			r.logger.Error("Dropping blob that aged out without a complete read; records not delivered before its last failure were not ingested",
 				zap.String("blob", name), zap.String("last_error", prog.LastReadError))
 			r.finalized(name)
 			continue
@@ -1767,6 +1850,7 @@ func (r *pollingReceiver) finalizeAgedBlobs(ctx context.Context, aged map[string
 			// (never nil at a nonzero offset, so replacement detection keeps working).
 			prog.Offset = newOffset
 			prog.Fingerprint = newFingerprint
+			prog.LastReadError = "" // finalize, not the mtime gate, owns retries from here
 			if errors.Is(err, errSealedBlobUnparseable) {
 				// The residue past the last record didn't parse. Keep the blob (skip the delete)
 				// and quarantine its entry so it is ignored until a later LastModified revives it.
@@ -1885,8 +1969,8 @@ func (r *pollingReceiver) flushSealedBlob(ctx context.Context, name string, prog
 	// retrackOrQuarantine retries it rather than counting it toward quarantine.
 	if r.cfg.BlobFormat == BlobFormatRecordsJSON {
 		bytesConsumed, _, err := r.consumeDelta(ctx, tail, offset == 0)
-		if err != nil {
-			return offset, fingerprint, fmt.Errorf("seal consume: %w", err)
+		if err != nil { // advance past any batches already sent so a retry does not re-send them
+			return offset + int64(bytesConsumed), fingerprint, fmt.Errorf("seal consume: %w", err)
 		}
 		// The bytes past the last consumed record must be a clean seal (the array close and
 		// any envelope trailer) before we delete the blob. Validate that residue in every
@@ -1906,8 +1990,8 @@ func (r *pollingReceiver) flushSealedBlob(ctx context.Context, name string, prog
 		// dropped and deleted like the legacy path, so a later completed write is re-read.
 		complete, bytesConsumed := blobconsume.SplitLineDelta(tail)
 		if bytesConsumed > 0 {
-			if _, err := r.consume(ctx, complete); err != nil {
-				return offset, fingerprint, fmt.Errorf("seal consume: %w", err)
+			if res, err := r.consumeBatches(ctx, complete, 0); err != nil {
+				return offset + int64(res.Sent), fingerprint, fmt.Errorf("seal consume: %w", err)
 			}
 		}
 		trailing := bytes.TrimSpace(tail[bytesConsumed:])
@@ -1920,14 +2004,14 @@ func (r *pollingReceiver) flushSealedBlob(ctx context.Context, name string, prog
 		if !blobconsume.IsJSONObject(trailing) {
 			return offset + int64(bytesConsumed), fingerprint, errSealedBlobUnparseable
 		}
-		if _, err := r.consume(ctx, trailing); err != nil {
+		if _, err := r.consumeBatches(ctx, trailing, 0); err != nil {
 			return offset + int64(bytesConsumed), fingerprint, fmt.Errorf("seal consume: %w", err)
 		}
 		return offset + int64(len(tail)), fingerprint, nil
 	}
 	// text has no parse-failure mode, so the whole tail is emitted.
-	if _, err := r.consume(ctx, tail); err != nil {
-		return offset, fingerprint, fmt.Errorf("seal consume: %w", err)
+	if res, err := r.consumeBatches(ctx, tail, 0); err != nil {
+		return offset + int64(res.Sent), fingerprint, fmt.Errorf("seal consume: %w", err)
 	}
 	return offset + int64(len(tail)), fingerprint, nil
 }

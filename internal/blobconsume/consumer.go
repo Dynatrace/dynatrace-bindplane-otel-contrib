@@ -42,7 +42,8 @@ type Consumer interface {
 	Consume(ctx context.Context, entityContent []byte) error
 	// ConsumeCounted is Consume that also reports how many records it parsed (consumed) and how
 	// many it forwarded downstream (emitted); consumed minus emitted is the records dropped as
-	// malformed or not sent because of a downstream error.
+	// malformed. On a downstream error a single-call consumer counts its unsent records as consumed,
+	// while a BatchConsumer counts only its delivered prefix.
 	ConsumeCounted(ctx context.Context, entityContent []byte) (consumed int, emitted int, err error)
 }
 

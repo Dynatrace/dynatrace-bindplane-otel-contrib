@@ -51,10 +51,16 @@ type BlobProgress struct {
 	// than re-reading from the start; like Quarantined it is not re-flushed and prunes at the horizon.
 	Sealed bool `json:"sealed,omitempty"`
 
-	// LastReadError (with Offset 0) marks a blob every read/consume attempt has failed, keeping the
-	// otherwise-untracked blob visible so its drop is logged with this reason if it ages out still
-	// never read. A successful read overwrites the entry, clearing it.
+	// LastReadError (with Offset 0) marks a blob no read has completed, keeping it visible so its drop is
+	// logged with this reason if it ages out so; a gzip entry's WholeSent may still record batches a failed
+	// read delivered. With Offset > 0 it marks a read that sent only some batches, so the mtime gate
+	// re-reads the rest. A successful read overwrites the entry, clearing it.
 	LastReadError string `json:"last_read_error,omitempty"`
+
+	// WholeSent is the decompressed bytes a failed whole (gzip) read delivered, and WholeETag the
+	// blob's ETag then; only a retry with the same non-empty ETag resumes after WholeSent.
+	WholeSent int64  `json:"whole_sent,omitempty"`
+	WholeETag string `json:"whole_etag,omitempty"`
 }
 
 // PollingCheckPoint extends the basic checkpoint to include lastPollTime for continuous polling

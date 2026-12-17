@@ -197,9 +197,9 @@ func (_c *MockBlobClient_DownloadBlobRange_Call) RunAndReturn(run func(context.C
 	return _c
 }
 
-// DownloadBlobStream provides a mock function with given fields: ctx, container, blobPath
-func (_m *MockBlobClient) DownloadBlobStream(ctx context.Context, container string, blobPath string) ([]byte, error) {
-	ret := _m.Called(ctx, container, blobPath)
+// DownloadBlobStream provides a mock function with given fields: ctx, container, blobPath, etag
+func (_m *MockBlobClient) DownloadBlobStream(ctx context.Context, container string, blobPath string, etag string) ([]byte, error) {
+	ret := _m.Called(ctx, container, blobPath, etag)
 
 	if len(ret) == 0 {
 		panic("no return value specified for DownloadBlobStream")
@@ -207,19 +207,19 @@ func (_m *MockBlobClient) DownloadBlobStream(ctx context.Context, container stri
 
 	var r0 []byte
 	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context, string, string) ([]byte, error)); ok {
-		return rf(ctx, container, blobPath)
+	if rf, ok := ret.Get(0).(func(context.Context, string, string, string) ([]byte, error)); ok {
+		return rf(ctx, container, blobPath, etag)
 	}
-	if rf, ok := ret.Get(0).(func(context.Context, string, string) []byte); ok {
-		r0 = rf(ctx, container, blobPath)
+	if rf, ok := ret.Get(0).(func(context.Context, string, string, string) []byte); ok {
+		r0 = rf(ctx, container, blobPath, etag)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).([]byte)
 		}
 	}
 
-	if rf, ok := ret.Get(1).(func(context.Context, string, string) error); ok {
-		r1 = rf(ctx, container, blobPath)
+	if rf, ok := ret.Get(1).(func(context.Context, string, string, string) error); ok {
+		r1 = rf(ctx, container, blobPath, etag)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -236,13 +236,14 @@ type MockBlobClient_DownloadBlobStream_Call struct {
 //   - ctx context.Context
 //   - container string
 //   - blobPath string
-func (_e *MockBlobClient_Expecter) DownloadBlobStream(ctx interface{}, container interface{}, blobPath interface{}) *MockBlobClient_DownloadBlobStream_Call {
-	return &MockBlobClient_DownloadBlobStream_Call{Call: _e.mock.On("DownloadBlobStream", ctx, container, blobPath)}
+//   - etag string
+func (_e *MockBlobClient_Expecter) DownloadBlobStream(ctx interface{}, container interface{}, blobPath interface{}, etag interface{}) *MockBlobClient_DownloadBlobStream_Call {
+	return &MockBlobClient_DownloadBlobStream_Call{Call: _e.mock.On("DownloadBlobStream", ctx, container, blobPath, etag)}
 }
 
-func (_c *MockBlobClient_DownloadBlobStream_Call) Run(run func(ctx context.Context, container string, blobPath string)) *MockBlobClient_DownloadBlobStream_Call {
+func (_c *MockBlobClient_DownloadBlobStream_Call) Run(run func(ctx context.Context, container string, blobPath string, etag string)) *MockBlobClient_DownloadBlobStream_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(string), args[2].(string))
+		run(args[0].(context.Context), args[1].(string), args[2].(string), args[3].(string))
 	})
 	return _c
 }
@@ -252,7 +253,7 @@ func (_c *MockBlobClient_DownloadBlobStream_Call) Return(_a0 []byte, _a1 error) 
 	return _c
 }
 
-func (_c *MockBlobClient_DownloadBlobStream_Call) RunAndReturn(run func(context.Context, string, string) ([]byte, error)) *MockBlobClient_DownloadBlobStream_Call {
+func (_c *MockBlobClient_DownloadBlobStream_Call) RunAndReturn(run func(context.Context, string, string, string) ([]byte, error)) *MockBlobClient_DownloadBlobStream_Call {
 	_c.Call.Return(run)
 	return _c
 }

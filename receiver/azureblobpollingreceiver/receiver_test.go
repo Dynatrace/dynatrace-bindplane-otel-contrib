@@ -872,17 +872,17 @@ func TestPollingReceiver_processBlob_DownloadsFullContentDespiteStaleSize(t *tes
 
 	mockClient := new(azureblob.MockBlobClient)
 	mockClient.EXPECT().
-		DownloadBlobStream(mock.Anything, "test-container", "flow/PT1H.json").
+		DownloadBlobStream(mock.Anything, "test-container", "flow/PT1H.json", mock.Anything).
 		Return(fullContent, nil)
 
 	receiver := &pollingReceiver{
 		logger:      logger,
 		cfg:         &Config{Container: "test-container", BlobFormat: BlobFormatRecordsJSON},
 		azureClient: mockClient,
-		consumer:    blobconsume.NewRecordsJSONLogsConsumer(sink, logger),
 		mut:         &sync.Mutex{},
 		wg:          &sync.WaitGroup{},
 	}
+	receiver.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(sink, logger))
 
 	_, err := receiver.processBlob(context.Background(), &azureblob.BlobInfo{
 		Name: "flow/PT1H.json",
@@ -921,16 +921,16 @@ func TestPollingReceiver_processBlob(t *testing.T) {
 		sink := new(consumertest.LogsSink)
 		mockClient := new(azureblob.MockBlobClient)
 		mockClient.EXPECT().
-			DownloadBlobStream(mock.Anything, "test-container", "flow/PT1H.json.GZ").
+			DownloadBlobStream(mock.Anything, "test-container", "flow/PT1H.json.GZ", mock.Anything).
 			Return(gzipBytes(t, records), nil)
 		r := &pollingReceiver{
 			logger:      zap.NewNop(),
 			cfg:         &Config{Container: "test-container", BlobFormat: BlobFormatRecordsJSON},
 			azureClient: mockClient,
-			consumer:    blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()),
 			mut:         &sync.Mutex{},
 			wg:          &sync.WaitGroup{},
 		}
+		r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()))
 		_, err := r.processBlob(context.Background(), &azureblob.BlobInfo{Name: "flow/PT1H.json.GZ"})
 		require.NoError(t, err, "an uppercase .GZ blob is gunzipped, not read as raw bytes")
 		require.Equal(t, 2, sink.LogRecordCount())
@@ -939,7 +939,7 @@ func TestPollingReceiver_processBlob(t *testing.T) {
 	t.Run("download error is returned", func(t *testing.T) {
 		mockClient := new(azureblob.MockBlobClient)
 		mockClient.EXPECT().
-			DownloadBlobStream(mock.Anything, "test-container", "flow/PT1H.json").
+			DownloadBlobStream(mock.Anything, "test-container", "flow/PT1H.json", mock.Anything).
 			Return(nil, errors.New("network error"))
 
 		r := &pollingReceiver{
@@ -958,17 +958,17 @@ func TestPollingReceiver_processBlob(t *testing.T) {
 		sink := new(consumertest.LogsSink)
 		mockClient := new(azureblob.MockBlobClient)
 		mockClient.EXPECT().
-			DownloadBlobStream(mock.Anything, "test-container", "flow/PT1H.json.gz").
+			DownloadBlobStream(mock.Anything, "test-container", "flow/PT1H.json.gz", mock.Anything).
 			Return(gzipBytes(t, records), nil)
 
 		r := &pollingReceiver{
 			logger:      zap.NewNop(),
 			cfg:         &Config{Container: "test-container", BlobFormat: BlobFormatRecordsJSON},
 			azureClient: mockClient,
-			consumer:    blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()),
 			mut:         &sync.Mutex{},
 			wg:          &sync.WaitGroup{},
 		}
+		r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()))
 		_, err := r.processBlob(context.Background(), &azureblob.BlobInfo{Name: "flow/PT1H.json.gz"})
 		require.NoError(t, err)
 		require.Equal(t, 2, sink.LogRecordCount())
@@ -977,7 +977,7 @@ func TestPollingReceiver_processBlob(t *testing.T) {
 	t.Run("corrupt gzip returns error", func(t *testing.T) {
 		mockClient := new(azureblob.MockBlobClient)
 		mockClient.EXPECT().
-			DownloadBlobStream(mock.Anything, "test-container", "flow/PT1H.json.gz").
+			DownloadBlobStream(mock.Anything, "test-container", "flow/PT1H.json.gz", mock.Anything).
 			Return([]byte("not gzip"), nil)
 
 		r := &pollingReceiver{
@@ -995,7 +995,7 @@ func TestPollingReceiver_processBlob(t *testing.T) {
 	t.Run("unsupported extension returns error", func(t *testing.T) {
 		mockClient := new(azureblob.MockBlobClient)
 		mockClient.EXPECT().
-			DownloadBlobStream(mock.Anything, "test-container", "flow/data.txt").
+			DownloadBlobStream(mock.Anything, "test-container", "flow/data.txt", mock.Anything).
 			Return(records, nil)
 
 		r := &pollingReceiver{
@@ -1017,7 +1017,7 @@ func TestPollingReceiver_processBlob(t *testing.T) {
 		sink := new(consumertest.LogsSink)
 		mockClient := new(azureblob.MockBlobClient)
 		mockClient.EXPECT().
-			DownloadBlobStream(mock.Anything, "test-container", "flow/data.txt").
+			DownloadBlobStream(mock.Anything, "test-container", "flow/data.txt", mock.Anything).
 			Return([]byte("line one\nline two\n"), nil)
 		r := &pollingReceiver{
 			logger:      zap.NewNop(),
@@ -1035,17 +1035,17 @@ func TestPollingReceiver_processBlob(t *testing.T) {
 	t.Run("consumer error is returned", func(t *testing.T) {
 		mockClient := new(azureblob.MockBlobClient)
 		mockClient.EXPECT().
-			DownloadBlobStream(mock.Anything, "test-container", "flow/PT1H.json").
+			DownloadBlobStream(mock.Anything, "test-container", "flow/PT1H.json", mock.Anything).
 			Return([]byte("{not valid json"), nil)
 
 		r := &pollingReceiver{
 			logger:      zap.NewNop(),
 			cfg:         &Config{Container: "test-container", BlobFormat: BlobFormatRecordsJSON},
 			azureClient: mockClient,
-			consumer:    blobconsume.NewRecordsJSONLogsConsumer(new(consumertest.LogsSink), zap.NewNop()),
 			mut:         &sync.Mutex{},
 			wg:          &sync.WaitGroup{},
 		}
+		r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(new(consumertest.LogsSink), zap.NewNop()))
 		_, err := r.processBlob(context.Background(), &azureblob.BlobInfo{Name: "flow/PT1H.json"})
 		require.ErrorContains(t, err, "consume")
 	})
@@ -1147,10 +1147,10 @@ func TestPollingReceiver_processBlobIncremental_TwoPollNoDupNoMiss(t *testing.T)
 		cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON},
 		azureClient: mockClient,
 		checkpoint:  checkpoint,
-		consumer:    blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()),
 		mut:         &sync.Mutex{},
 		wg:          &sync.WaitGroup{},
 	}
+	r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()))
 	blob := func(lm time.Time) *azureblob.BlobInfo {
 		mu.Lock()
 		defer mu.Unlock()
@@ -1206,10 +1206,10 @@ func TestPollingReceiver_Incremental_ConcurrentBlobsNoRace(t *testing.T) {
 		azureClient:        mockClient,
 		checkpoint:         NewPollingCheckpoint(),
 		supportedTelemetry: pipeline.SignalLogs,
-		consumer:           blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()),
 		mut:                &sync.Mutex{},
 		wg:                 &sync.WaitGroup{},
 	}
+	r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()))
 	// Wire real telemetry so the per-goroutine record path (consume -> counter Add) runs under -race.
 	tt := componenttest.NewTelemetry()
 	t.Cleanup(func() { require.NoError(t, tt.Shutdown(context.Background())) })
@@ -1258,10 +1258,10 @@ func TestPollingReceiver_processBlobIncremental_FingerprintGrowsWhenOffsetOutrun
 		cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, FingerprintSize: fpSize},
 		azureClient: mockClient,
 		checkpoint:  cp,
-		consumer:    blobconsume.NewRecordsJSONLogsConsumer(new(consumertest.LogsSink), zap.NewNop()),
 		mut:         &sync.Mutex{},
 		wg:          &sync.WaitGroup{},
 	}
+	r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(new(consumertest.LogsSink), zap.NewNop()))
 
 	require.NoError(t, procErr(r.processBlobIncremental(context.Background(), &azureblob.BlobInfo{Name: "b.json", Size: int64(len(content)), LastModified: lm.Add(time.Minute)})))
 
@@ -1273,7 +1273,7 @@ func TestPollingReceiver_processBlobIncremental_FingerprintGrowsWhenOffsetOutrun
 
 func TestPollingReceiver_processBlobIncremental_Branches(t *testing.T) {
 	newReceiver := func(sink *consumertest.LogsSink, cp *PollingCheckPoint, format BlobFormat, client azureblob.BlobClient) *pollingReceiver {
-		var consumer blobconsume.Consumer
+		var consumer blobconsume.BatchConsumer
 		switch format {
 		case BlobFormatJSON:
 			consumer = blobconsume.NewNDJSONLogsConsumer(sink, zap.NewNop())
@@ -1282,15 +1282,15 @@ func TestPollingReceiver_processBlobIncremental_Branches(t *testing.T) {
 		default:
 			consumer = blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop())
 		}
-		return &pollingReceiver{
+		r := &pollingReceiver{
 			logger:      zap.NewNop(),
 			cfg:         &Config{Container: "c", BlobFormat: format, EnableIncrementalRead: true, EnablePerLineText: format == BlobFormatText},
 			azureClient: client,
 			checkpoint:  cp,
-			consumer:    consumer,
 			mut:         &sync.Mutex{},
 			wg:          &sync.WaitGroup{},
 		}
+		return r.withConsumer(consumer)
 	}
 	lm := time.Date(2026, 8, 31, 14, 0, 0, 0, time.UTC)
 	serve := func(content *[]byte) func(context.Context, string, string, int64, int64) ([]byte, int64, error) {
@@ -1371,10 +1371,10 @@ func TestPollingReceiver_processBlobIncremental_Branches(t *testing.T) {
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON},
 			azureClient: mockClient,
 			checkpoint:  NewPollingCheckpoint(),
-			consumer:    blobconsume.NewRecordsJSONLogsConsumer(consumertest.NewErr(errors.New("downstream boom")), zap.NewNop()),
 			mut:         &sync.Mutex{},
 			wg:          &sync.WaitGroup{},
 		}
+		r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(consumertest.NewErr(errors.New("downstream boom")), zap.NewNop()))
 		_, err := r.processBlobIncremental(context.Background(), &azureblob.BlobInfo{Name: "b.json", Size: 21, LastModified: lm})
 		require.ErrorContains(t, err, "consume")
 	})
@@ -1454,12 +1454,12 @@ func TestPollingReceiver_Incremental_HorizonRevisitAndMtimeGate(t *testing.T) {
 		checkpoint:         NewPollingCheckpoint(),
 		checkpointStore:    storageclient.NewNopStorage(),
 		supportedTelemetry: pipeline.SignalLogs,
-		consumer:           blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()),
 		mut:                &sync.Mutex{},
 		wg:                 &sync.WaitGroup{},
 		nowFn:              clock.Now,
 		revisitWindow:      defaultIncrementalRevisitWindow, // resolved by newPollingReceiver in production
 	}
+	r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()))
 
 	mockClient.EXPECT().
 		StreamBlobs(mock.Anything, "c", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
@@ -1514,7 +1514,7 @@ func TestPollingReceiver_processBlobWholeTracked(t *testing.T) {
 	mockClient := new(azureblob.MockBlobClient)
 	sink := new(consumertest.LogsSink)
 	gz := gzipBytes(t, []byte(`{"records":[{"a":1}]}`))
-	mockClient.EXPECT().DownloadBlobStream(mock.Anything, "c", "b.json.gz").Return(gz, nil)
+	mockClient.EXPECT().DownloadBlobStream(mock.Anything, "c", "b.json.gz", mock.Anything).Return(gz, nil)
 
 	cp := NewPollingCheckpoint()
 	r := &pollingReceiver{
@@ -1522,10 +1522,10 @@ func TestPollingReceiver_processBlobWholeTracked(t *testing.T) {
 		cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON},
 		azureClient: mockClient,
 		checkpoint:  cp,
-		consumer:    blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()),
 		mut:         &sync.Mutex{},
 		wg:          &sync.WaitGroup{},
 	}
+	r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()))
 	lm := time.Date(2026, 8, 31, 14, 0, 0, 0, time.UTC)
 	processed, err := r.processBlobWholeTracked(context.Background(),
 		&azureblob.BlobInfo{Name: "b.json.gz", Size: int64(len(gz)), LastModified: lm})
@@ -1546,17 +1546,17 @@ func TestPollingReceiver_processBlobWholeTracked(t *testing.T) {
 		mc := new(azureblob.MockBlobClient)
 		sink2 := new(consumertest.LogsSink)
 		gzBad := gzipBytes(t, []byte("not json\nstill not json\n"))
-		mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "bad.json.gz").Return(gzBad, nil)
+		mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "bad.json.gz", mock.Anything).Return(gzBad, nil)
 		cp2 := NewPollingCheckpoint()
 		r2 := &pollingReceiver{
 			logger:      zap.NewNop(),
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatJSON},
 			azureClient: mc,
 			checkpoint:  cp2,
-			consumer:    blobconsume.NewNDJSONLogsConsumer(sink2, zap.NewNop()),
 			mut:         &sync.Mutex{},
 			wg:          &sync.WaitGroup{},
 		}
+		r2.withConsumer(blobconsume.NewNDJSONLogsConsumer(sink2, zap.NewNop()))
 		processed, err := r2.processBlobWholeTracked(context.Background(),
 			&azureblob.BlobInfo{Name: "bad.json.gz", Size: int64(len(gzBad)), LastModified: lm})
 		require.NoError(t, err)
@@ -1580,16 +1580,16 @@ func TestPollingReceiver_processBlobWholeTracked(t *testing.T) {
 			logger:      zap.NewNop(),
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON},
 			azureClient: mc, checkpoint: cp2,
-			consumer: blobconsume.NewRecordsJSONLogsConsumer(sink2, zap.NewNop()),
-			mut:      &sync.Mutex{}, wg: &sync.WaitGroup{},
+			mut: &sync.Mutex{}, wg: &sync.WaitGroup{},
 		}
+		r2.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(sink2, zap.NewNop()))
 		lm2 := time.Date(2026, 8, 31, 14, 0, 0, 0, time.UTC)
-		mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "g.json.gz").Return(gen1, nil).Once()
+		mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "g.json.gz", mock.Anything).Return(gen1, nil).Once()
 		_, err := r2.processBlobWholeTracked(context.Background(), &azureblob.BlobInfo{Name: "g.json.gz", Size: int64(len(gen1)), LastModified: lm2})
 		require.NoError(t, err)
 		require.Equal(t, 2, sink2.LogRecordCount(), "first read emits the two records")
 
-		mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "g.json.gz").Return(grown, nil).Once()
+		mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "g.json.gz", mock.Anything).Return(grown, nil).Once()
 		_, err = r2.processBlobWholeTracked(context.Background(), &azureblob.BlobInfo{Name: "g.json.gz", Size: int64(len(grown)), LastModified: lm2.Add(time.Minute)})
 		require.NoError(t, err)
 		require.Equal(t, 6, sink2.LogRecordCount(), "the whole blob is re-read: the two original records are re-emitted plus the two new ones")
@@ -1597,7 +1597,7 @@ func TestPollingReceiver_processBlobWholeTracked(t *testing.T) {
 
 	t.Run("download error is propagated and the blob is tracked as never-read", func(t *testing.T) {
 		mc := new(azureblob.MockBlobClient)
-		mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "bad.json.gz").Return(nil, errors.New("gz boom"))
+		mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "bad.json.gz", mock.Anything).Return(nil, errors.New("gz boom"))
 		cp2 := NewPollingCheckpoint()
 		r2 := &pollingReceiver{
 			logger:      zap.NewNop(),
@@ -1622,7 +1622,7 @@ func TestPollingReceiver_processBlobWholeTracked(t *testing.T) {
 		// must be quarantined (progress recorded) rather than re-errored every poll, which
 		// would re-download the same unparseable blob forever.
 		mc := new(azureblob.MockBlobClient)
-		mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "corrupt.json.gz").Return([]byte("not gzip at all"), nil)
+		mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "corrupt.json.gz", mock.Anything).Return([]byte("not gzip at all"), nil)
 		cp2 := NewPollingCheckpoint()
 		r2 := &pollingReceiver{
 			logger:      zap.NewNop(),
@@ -1647,7 +1647,7 @@ func TestPollingReceiver_processBlobWholeTracked(t *testing.T) {
 		// never-read (so its drop is logged at age-out) and retried via the LastReadError bypass;
 		// quarantining it would strand a valid blob's records (a gzip mtime never re-triggers).
 		mc := new(azureblob.MockBlobClient)
-		mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "backpressure.json.gz").
+		mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "backpressure.json.gz", mock.Anything).
 			Return(gzipBytes(t, []byte(`{"records":[{"a":1}]}`)), nil)
 		cp2 := NewPollingCheckpoint()
 		r2 := &pollingReceiver{
@@ -1655,10 +1655,10 @@ func TestPollingReceiver_processBlobWholeTracked(t *testing.T) {
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON},
 			azureClient: mc,
 			checkpoint:  cp2,
-			consumer:    blobconsume.NewRecordsJSONLogsConsumer(consumertest.NewErr(errors.New("sending queue is full")), zap.NewNop()),
 			mut:         &sync.Mutex{},
 			wg:          &sync.WaitGroup{},
 		}
+		r2.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(consumertest.NewErr(errors.New("sending queue is full")), zap.NewNop()))
 		processed, err := r2.processBlobWholeTracked(context.Background(), &azureblob.BlobInfo{Name: "backpressure.json.gz", Size: 20, LastModified: lm})
 		require.Error(t, err, "a transient downstream failure is surfaced, not swallowed")
 		require.False(t, processed)
@@ -1674,17 +1674,17 @@ func TestPollingReceiver_processBlobWholeTracked_textGzip(t *testing.T) {
 	mc := new(azureblob.MockBlobClient)
 	sink := new(consumertest.LogsSink)
 	gz := gzipBytes(t, []byte("line1\nline2\nline3\n"))
-	mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "b.txt.gz").Return(gz, nil)
+	mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "b.txt.gz", mock.Anything).Return(gz, nil)
 	cp := NewPollingCheckpoint()
 	r := &pollingReceiver{
 		logger:      zap.NewNop(),
 		cfg:         &Config{Container: "c", BlobFormat: BlobFormatText, EnablePerLineText: true, EnableIncrementalRead: true},
 		azureClient: mc,
 		checkpoint:  cp,
-		consumer:    blobconsume.NewLineTextLogsConsumer(sink),
 		mut:         &sync.Mutex{},
 		wg:          &sync.WaitGroup{},
 	}
+	r.withConsumer(blobconsume.NewLineTextLogsConsumer(sink))
 	lm := time.Date(2026, 8, 31, 14, 0, 0, 0, time.UTC)
 	processed, err := r.processBlobWholeTracked(context.Background(), &azureblob.BlobInfo{Name: "b.txt.gz", Size: int64(len(gz)), LastModified: lm})
 	require.NoError(t, err)
@@ -1711,10 +1711,10 @@ func TestPollingReceiver_neverReadFailureTrackedAndLoggedAtAgeOut(t *testing.T) 
 		cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, EnableIncrementalRead: true, DeleteOnRead: true},
 		azureClient: mockClient,
 		checkpoint:  cp,
-		consumer:    blobconsume.NewRecordsJSONLogsConsumer(consumertest.NewErr(errors.New("sending queue is full")), zap.NewNop()),
 		mut:         &sync.Mutex{},
 		wg:          &sync.WaitGroup{},
 	}
+	r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(consumertest.NewErr(errors.New("sending queue is full")), zap.NewNop()))
 
 	_, err := r.processBlobIncremental(context.Background(), &azureblob.BlobInfo{Name: "b.json", Size: 21, LastModified: lm})
 	require.Error(t, err)
@@ -1725,9 +1725,10 @@ func TestPollingReceiver_neverReadFailureTrackedAndLoggedAtAgeOut(t *testing.T) 
 
 	r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": prog})
 	mockClient.AssertNotCalled(t, "DeleteBlob") // never read, so never delete
-	warnings := logs.FilterMessageSnippet("aged out without a successful read").All()
-	require.Len(t, warnings, 1, "the drop is logged once")
-	require.NotEmpty(t, warnings[0].ContextMap()["last_error"], "with the failure reason")
+	drops := logs.FilterMessageSnippet("aged out without a complete read").All()
+	require.Len(t, drops, 1, "the drop is logged once")
+	require.Equal(t, zap.ErrorLevel, drops[0].Level, "at error level, since records were lost")
+	require.NotEmpty(t, drops[0].ContextMap()["last_error"], "with the failure reason")
 }
 
 func TestPollingReceiver_trackNeverReadFailurePreservesQuarantine(t *testing.T) {
@@ -1805,7 +1806,7 @@ func TestPollingReceiver_neverReadGzipTrackedAndLoggedAtAgeOut(t *testing.T) {
 	core, logs := observer.New(zap.WarnLevel)
 
 	mc := new(azureblob.MockBlobClient)
-	mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "b.json.gz").Return(nil, errors.New("throttled")) // transient
+	mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "b.json.gz", mock.Anything).Return(nil, errors.New("throttled")) // transient
 	cp := NewPollingCheckpoint()
 	r := &pollingReceiver{
 		logger:      zap.New(core),
@@ -1830,7 +1831,8 @@ func TestPollingReceiver_neverReadGzipTrackedAndLoggedAtAgeOut(t *testing.T) {
 		"a never-read gzip is retried, not skipped by the mtime gate")
 
 	r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json.gz": prog})
-	require.Equal(t, 1, logs.FilterMessageSnippet("aged out without a successful read").Len(), "the drop is logged")
+	require.Equal(t, 1, logs.FilterMessageSnippet("aged out without a complete read").FilterLevelExact(zap.ErrorLevel).Len(),
+		"the drop is logged at error level")
 }
 
 func TestPollingReceiver_recordsJSONNonObjectElementQuarantinedNotStalled(t *testing.T) {
@@ -1850,10 +1852,10 @@ func TestPollingReceiver_recordsJSONNonObjectElementQuarantinedNotStalled(t *tes
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, EnableIncrementalRead: true},
 			azureClient: mockClient,
 			checkpoint:  cp,
-			consumer:    blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()),
 			mut:         &sync.Mutex{},
 			wg:          &sync.WaitGroup{},
 		}
+		r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()))
 		// Poll 1: emits the record before the non-object element; not yet quarantined.
 		require.NoError(t, procErr(r.processBlobIncremental(context.Background(), &azureblob.BlobInfo{Name: "b.json", Size: int64(len(content)), LastModified: lm})))
 		require.Equal(t, 1, sink.LogRecordCount())
@@ -1898,7 +1900,7 @@ func TestPollingReceiver_gzipTransientFailureDoesNotClobberSuccess(t *testing.T)
 	cp := NewPollingCheckpoint()
 	cp.UpdateProgress("b.json.gz", BlobProgress{Offset: 100, LastModified: lm})
 	mc := new(azureblob.MockBlobClient)
-	mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "b.json.gz").Return(nil, errors.New("throttled")) // transient
+	mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "b.json.gz", mock.Anything).Return(nil, errors.New("throttled")) // transient
 	r := &pollingReceiver{
 		logger:      zap.NewNop(),
 		cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, EnableIncrementalRead: true},
@@ -1997,10 +1999,10 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 			logger:      zap.NewNop(),
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatJSON, DeleteOnRead: true, EnableIncrementalRead: true},
 			azureClient: mockClient,
-			consumer:    blobconsume.NewNDJSONLogsConsumer(sink, zap.NewNop()),
 			mut:         &sync.Mutex{},
 			wg:          &sync.WaitGroup{},
 		}
+		r.withConsumer(blobconsume.NewNDJSONLogsConsumer(sink, zap.NewNop()))
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {Offset: 10}})
 		require.Equal(t, 1, sink.LogRecordCount(), "the unterminated final line is flushed at seal")
 		mockClient.AssertExpectations(t)
@@ -2022,10 +2024,10 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatJSON, DeleteOnRead: true, EnableIncrementalRead: true},
 			azureClient: mockClient,
 			checkpoint:  cp,
-			consumer:    blobconsume.NewNDJSONLogsConsumer(sink, zap.NewNop()),
 			mut:         &sync.Mutex{},
 			wg:          &sync.WaitGroup{},
 		}
+		r.withConsumer(blobconsume.NewNDJSONLogsConsumer(sink, zap.NewNop()))
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {Offset: 10}})
 		require.Equal(t, 1, sink.LogRecordCount(), "the complete line before the truncation is emitted")
 		mockClient.AssertNotCalled(t, "DeleteBlob")
@@ -2048,9 +2050,9 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 			logger:      zap.NewNop(),
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatJSON, DeleteOnRead: true, EnableIncrementalRead: true},
 			azureClient: mockClient, checkpoint: cp,
-			consumer: blobconsume.NewNDJSONLogsConsumer(sink, zap.NewNop()),
-			mut:      &sync.Mutex{}, wg: &sync.WaitGroup{},
+			mut: &sync.Mutex{}, wg: &sync.WaitGroup{},
 		}
+		r.withConsumer(blobconsume.NewNDJSONLogsConsumer(sink, zap.NewNop()))
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {Offset: 10}})
 		require.Equal(t, 1, sink.LogRecordCount(), "the complete object line is emitted")
 		mockClient.AssertNotCalled(t, "DeleteBlob")
@@ -2071,10 +2073,10 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatJSON, DeleteOnRead: true, EnableIncrementalRead: true},
 			azureClient: mc,
 			checkpoint:  cp,
-			consumer:    blobconsume.NewNDJSONLogsConsumer(consumertest.NewErr(errors.New("queue full")), zap.NewNop()),
 			mut:         &sync.Mutex{},
 			wg:          &sync.WaitGroup{},
 		}
+		r.withConsumer(blobconsume.NewNDJSONLogsConsumer(consumertest.NewErr(errors.New("queue full")), zap.NewNop()))
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {Offset: 0, LastModified: time.Unix(100, 0)}})
 		mc.AssertNotCalled(t, "DeleteBlob")
 		got, ok := cp.ProgressFor("b.json")
@@ -2093,10 +2095,10 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatText, EnableIncrementalRead: true, EnablePerLineText: true},
 			azureClient: mockClient,
 			checkpoint:  NewPollingCheckpoint(),
-			consumer:    blobconsume.NewLineTextLogsConsumer(sink),
 			mut:         &sync.Mutex{},
 			wg:          &sync.WaitGroup{},
 		}
+		r.withConsumer(blobconsume.NewLineTextLogsConsumer(sink))
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.txt": {Offset: 10, LastModified: time.Unix(100, 0)}})
 		require.Equal(t, 1, sink.LogRecordCount(), "the unterminated final line is flushed as one record")
 	})
@@ -2111,10 +2113,10 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatText, DeleteOnRead: true, EnableIncrementalRead: true, EnablePerLineText: true},
 			azureClient: mc,
 			checkpoint:  cp,
-			consumer:    blobconsume.NewLineTextLogsConsumer(consumertest.NewErr(errors.New("queue full"))),
 			mut:         &sync.Mutex{},
 			wg:          &sync.WaitGroup{},
 		}
+		r.withConsumer(blobconsume.NewLineTextLogsConsumer(consumertest.NewErr(errors.New("queue full"))))
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.txt": {Offset: 0, LastModified: time.Unix(100, 0)}})
 		mc.AssertNotCalled(t, "DeleteBlob")
 		got, ok := cp.ProgressFor("b.txt")
@@ -2135,10 +2137,10 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 			logger:      zap.NewNop(),
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, DeleteOnRead: true, EnableIncrementalRead: true},
 			azureClient: mockClient,
-			consumer:    blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()),
 			mut:         &sync.Mutex{},
 			wg:          &sync.WaitGroup{},
 		}
+		r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()))
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {Offset: 19}})
 		require.Equal(t, 1, sink.LogRecordCount(), "the final same-second record is recovered at seal")
 		mockClient.AssertExpectations(t)
@@ -2320,10 +2322,10 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, DeleteOnRead: true, EnableIncrementalRead: true},
 			azureClient: mockClient,
 			checkpoint:  cp,
-			consumer:    blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()),
 			mut:         &sync.Mutex{},
 			wg:          &sync.WaitGroup{},
 		}
+		r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()))
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {Offset: 19, LastModified: time.Unix(100, 0)}})
 		mockClient.AssertNotCalled(t, "DeleteBlob")
 		got, ok := cp.ProgressFor("b.json")
@@ -2352,10 +2354,10 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, DeleteOnRead: false, EnableIncrementalRead: true},
 			azureClient: mockClient,
 			checkpoint:  cp,
-			consumer:    blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()),
 			mut:         &sync.Mutex{},
 			wg:          &sync.WaitGroup{},
 		}
+		r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()))
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {Offset: 50, Fingerprint: []byte("STALE-OLD-FINGERPRINT"), LastModified: time.Unix(100, 0)}})
 		got, ok := cp.ProgressFor("b.json")
 		require.True(t, ok, "the blob with an unparseable residue is kept")
@@ -2503,10 +2505,10 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, DeleteOnRead: true, EnableIncrementalRead: true},
 			azureClient: mockClient,
 			checkpoint:  cp,
-			consumer:    blobconsume.NewRecordsJSONLogsConsumer(consumertest.NewErr(errors.New("downstream outage")), zap.NewNop()),
 			mut:         &sync.Mutex{},
 			wg:          &sync.WaitGroup{},
 		}
+		r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(consumertest.NewErr(errors.New("downstream outage")), zap.NewNop()))
 		prog := BlobProgress{Offset: 19, LastModified: time.Unix(100, 0)}
 		for i := 1; i <= maxFinalizeFailures+1; i++ {
 			r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": prog})
@@ -2536,10 +2538,10 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, DeleteOnRead: true, EnableIncrementalRead: true},
 			azureClient: mockClient,
 			checkpoint:  cp,
-			consumer:    blobconsume.NewRecordsJSONLogsConsumer(new(consumertest.LogsSink), zap.NewNop()),
 			mut:         &sync.Mutex{},
 			wg:          &sync.WaitGroup{},
 		}
+		r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(new(consumertest.LogsSink), zap.NewNop()))
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {Offset: 50, Fingerprint: []byte("STALE-OLD-FINGERPRINT"), LastModified: time.Unix(100, 0)}})
 		got, ok := cp.ProgressFor("b.json")
 		require.True(t, ok, "the failed delete re-tracks the blob")
@@ -2561,10 +2563,10 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, DeleteOnRead: true, EnableIncrementalRead: true},
 			azureClient: mockClient,
 			checkpoint:  cp,
-			consumer:    blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()),
 			mut:         &sync.Mutex{},
 			wg:          &sync.WaitGroup{},
 		}
+		r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()))
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {Offset: 19, LastModified: time.Unix(100, 0)}})
 		require.Equal(t, 1, sink.LogRecordCount(), "the trailing record is emitted once")
 		got, ok := cp.ProgressFor("b.json")
@@ -2797,10 +2799,10 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, DeleteOnRead: true, EnableIncrementalRead: true},
 			azureClient: mockClient,
 			checkpoint:  cp,
-			consumer:    blobconsume.NewRecordsJSONLogsConsumer(consumertest.NewErr(errors.New("downstream boom")), zap.NewNop()),
 			mut:         &sync.Mutex{},
 			wg:          &sync.WaitGroup{},
 		}
+		r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(consumertest.NewErr(errors.New("downstream boom")), zap.NewNop()))
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {Offset: 19}})
 		mockClient.AssertNotCalled(t, "DeleteBlob")
 		got, ok := cp.ProgressFor("b.json")
@@ -2820,10 +2822,10 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatJSON, DeleteOnRead: true, EnableIncrementalRead: true},
 			azureClient: mockClient,
 			checkpoint:  cp,
-			consumer:    blobconsume.NewNDJSONLogsConsumer(consumertest.NewErr(errors.New("downstream boom")), zap.NewNop()),
 			mut:         &sync.Mutex{},
 			wg:          &sync.WaitGroup{},
 		}
+		r.withConsumer(blobconsume.NewNDJSONLogsConsumer(consumertest.NewErr(errors.New("downstream boom")), zap.NewNop()))
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{"b.json": {Offset: 7}})
 		mockClient.AssertNotCalled(t, "DeleteBlob")
 		got, ok := cp.ProgressFor("b.json")
@@ -2849,10 +2851,10 @@ func TestPollingReceiver_finalizeAgedBlobs(t *testing.T) {
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatJSON, DeleteOnRead: true, EnableIncrementalRead: true},
 			azureClient: mockClient,
 			checkpoint:  NewPollingCheckpoint(),
-			consumer:    blobconsume.NewNDJSONLogsConsumer(sink, zap.NewNop()),
 			mut:         &sync.Mutex{},
 			wg:          &sync.WaitGroup{},
 		}
+		r.withConsumer(blobconsume.NewNDJSONLogsConsumer(sink, zap.NewNop()))
 		r.finalizeAgedBlobs(context.Background(), map[string]BlobProgress{
 			"b.json": {Offset: 50, Fingerprint: []byte("stale-fingerprint-of-the-old-blob")},
 		})
@@ -3009,12 +3011,12 @@ func TestPollingReceiver_processBlobIncremental_ErrorPaths(t *testing.T) {
 		name    string
 		format  BlobFormat
 		content []byte
-		newCons func(consumertest.Consumer) blobconsume.Consumer
+		newCons func(consumertest.Consumer) blobconsume.BatchConsumer
 	}{
-		{"ndjson consumer error", BlobFormatJSON, []byte("{\"a\":1}\n"), func(c consumertest.Consumer) blobconsume.Consumer {
+		{"ndjson consumer error", BlobFormatJSON, []byte("{\"a\":1}\n"), func(c consumertest.Consumer) blobconsume.BatchConsumer {
 			return blobconsume.NewNDJSONLogsConsumer(c, zap.NewNop())
 		}},
-		{"text consumer error", BlobFormatText, []byte("a line\n"), func(c consumertest.Consumer) blobconsume.Consumer {
+		{"text consumer error", BlobFormatText, []byte("a line\n"), func(c consumertest.Consumer) blobconsume.BatchConsumer {
 			return blobconsume.NewLineTextLogsConsumer(c)
 		}},
 	} {
@@ -3027,10 +3029,10 @@ func TestPollingReceiver_processBlobIncremental_ErrorPaths(t *testing.T) {
 				cfg:         &Config{Container: "c", BlobFormat: tc.format, EnableIncrementalRead: true, EnablePerLineText: tc.format == BlobFormatText},
 				azureClient: mockClient,
 				checkpoint:  NewPollingCheckpoint(),
-				consumer:    tc.newCons(consumertest.NewErr(errors.New("downstream boom"))),
 				mut:         &sync.Mutex{},
 				wg:          &sync.WaitGroup{},
 			}
+			r.withConsumer(tc.newCons(consumertest.NewErr(errors.New("downstream boom"))))
 			_, err := r.processBlobIncremental(context.Background(), &azureblob.BlobInfo{Name: "b.json", Size: int64(len(tc.content)), LastModified: lm})
 			require.ErrorContains(t, err, "consume")
 		})
@@ -3094,10 +3096,10 @@ func TestPollingReceiver_processBlobIncremental_RangeNotSatisfiableTolerated(t *
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, EnableIncrementalRead: true},
 			azureClient: mockClient,
 			checkpoint:  cp,
-			consumer:    blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()),
 			mut:         &sync.Mutex{},
 			wg:          &sync.WaitGroup{},
 		}
+		r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()))
 		require.NoError(t, procErr(r.processBlobIncremental(context.Background(), &azureblob.BlobInfo{Name: "b.json", Size: int64(len(newContent)), LastModified: lm.Add(time.Minute)})))
 		require.Equal(t, 1, sink.LogRecordCount(), "the replacement blob is read from the start")
 		prog, _ := cp.ProgressFor("b.json")
@@ -3144,9 +3146,9 @@ func TestPollingReceiver_processBlobIncremental_UppercaseJSONExtensionAccepted(t
 		logger:      zap.NewNop(),
 		cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, EnableIncrementalRead: true},
 		azureClient: mc, checkpoint: cp,
-		consumer: blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()),
-		mut:      &sync.Mutex{}, wg: &sync.WaitGroup{},
+		mut: &sync.Mutex{}, wg: &sync.WaitGroup{},
 	}
+	r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()))
 	require.NoError(t, procErr(r.processBlobIncremental(context.Background(), &azureblob.BlobInfo{Name: "flow/PT1H.JSON", Size: int64(len(content)), LastModified: time.Now().UTC()})))
 	require.Equal(t, 1, sink.LogRecordCount(), "the uppercase-extension blob is ingested, not quarantined")
 	got, _ := cp.ProgressFor("flow/PT1H.JSON")
@@ -3185,15 +3187,15 @@ func TestPollingReceiver_processBlobGoRoutine_ProcessedCount(t *testing.T) {
 	// The poll summary's processed count should reflect blobs that actually emitted records,
 	// not no-ops: a quarantined wrong-extension blob is handled but must not be counted.
 	base := func(mc azureblob.BlobClient) *pollingReceiver {
-		return &pollingReceiver{
+		r := &pollingReceiver{
 			logger:      zap.NewNop(),
 			cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, EnableIncrementalRead: true},
 			azureClient: mc,
 			checkpoint:  NewPollingCheckpoint(),
-			consumer:    blobconsume.NewRecordsJSONLogsConsumer(new(consumertest.LogsSink), zap.NewNop()),
 			mut:         &sync.Mutex{},
 			wg:          &sync.WaitGroup{},
 		}
+		return r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(new(consumertest.LogsSink), zap.NewNop()))
 	}
 
 	t.Run("a blob that emits a record is counted", func(t *testing.T) {
@@ -3253,10 +3255,10 @@ func TestPollingReceiver_processBlobIncremental_SmallRecordsJSONNoDuplicate(t *t
 		cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, EnableIncrementalRead: true},
 		azureClient: mc,
 		checkpoint:  cp,
-		consumer:    blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()),
 		mut:         &sync.Mutex{},
 		wg:          &sync.WaitGroup{},
 	}
+	r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()))
 	lm := time.Date(2026, 8, 31, 14, 0, 0, 0, time.UTC)
 	require.NoError(t, procErr(r.processBlobIncremental(context.Background(), &azureblob.BlobInfo{Name: "b.json", Size: int64(len(content)), LastModified: lm})))
 	require.Equal(t, 1, sink.LogRecordCount())
@@ -3298,10 +3300,10 @@ func TestPollingReceiver_processBlobIncremental_StaleHeadNoDuplicate(t *testing.
 		cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, EnableIncrementalRead: true},
 		azureClient: mc,
 		checkpoint:  cp,
-		consumer:    blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()),
 		mut:         &sync.Mutex{},
 		wg:          &sync.WaitGroup{},
 	}
+	r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()))
 	lm := time.Date(2026, 8, 31, 14, 0, 0, 0, time.UTC)
 
 	// Poll 1: fresh blob, offset 0 (delta read only). Emits {"a":1}, offset -> 19.
@@ -3331,16 +3333,17 @@ func TestPollingReceiver_processBlobIncremental_NoRecordDeltaNotCounted(t *testi
 	// footer, or a whitespace-only line) must report processed=false so the poll summary's
 	// blob count excludes it.
 	lm := time.Unix(100, 0)
-	newR := func(format BlobFormat, cons blobconsume.Consumer) (*pollingReceiver, *azureblob.MockBlobClient) {
+	newR := func(format BlobFormat, cons blobconsume.BatchConsumer) (*pollingReceiver, *azureblob.MockBlobClient) {
 		mc := new(azureblob.MockBlobClient)
 		cp := NewPollingCheckpoint()
 		cp.UpdateProgress("b.json", BlobProgress{Offset: 19, Fingerprint: blobconsume.Fingerprint([]byte(`{"records":[{"a":1}`), defaultFingerprintSize), LastModified: lm})
 		r := &pollingReceiver{
 			logger:      zap.NewNop(),
 			cfg:         &Config{Container: "c", BlobFormat: format, EnableIncrementalRead: true, AssumeAppendOnly: true},
-			azureClient: mc, checkpoint: cp, consumer: cons,
+			azureClient: mc, checkpoint: cp,
 			mut: &sync.Mutex{}, wg: &sync.WaitGroup{},
 		}
+		r.withConsumer(cons)
 		return r, mc
 	}
 
@@ -3378,9 +3381,9 @@ func TestPollingReceiver_processBlobIncremental_NilFingerprintRevivalResumesAtOf
 		logger:      zap.NewNop(),
 		cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, EnableIncrementalRead: true},
 		azureClient: mc, checkpoint: cp,
-		consumer: blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()),
-		mut:      &sync.Mutex{}, wg: &sync.WaitGroup{},
+		mut: &sync.Mutex{}, wg: &sync.WaitGroup{},
 	}
+	r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()))
 	require.NoError(t, procErr(r.processBlobIncremental(context.Background(), &azureblob.BlobInfo{Name: "b.json", Size: int64(len(content)), LastModified: time.Unix(200, 0)})))
 	require.Equal(t, 1, sink.LogRecordCount(), "only the record past the stored offset is emitted, no re-read from 0")
 	got, _ := cp.ProgressFor("b.json")
@@ -3404,9 +3407,9 @@ func TestPollingReceiver_processBlobIncremental_DetectsReplacementAfterSealReset
 		logger:      zap.NewNop(),
 		cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, EnableIncrementalRead: true},
 		azureClient: mc, checkpoint: cp,
-		consumer: blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()),
-		mut:      &sync.Mutex{}, wg: &sync.WaitGroup{},
+		mut: &sync.Mutex{}, wg: &sync.WaitGroup{},
 	}
+	r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()))
 	require.NoError(t, procErr(r.processBlobIncremental(context.Background(), &azureblob.BlobInfo{Name: "b.json", Size: int64(len(thirdGen)), LastModified: time.Unix(200, 0)})))
 	require.Equal(t, 1, sink.LogRecordCount(), "the further replacement is detected and re-read from 0")
 	got, _ := cp.ProgressFor("b.json")
@@ -3431,9 +3434,9 @@ func TestPollingReceiver_processBlobIncremental_ShorterReplacementSharedPrefixRe
 		logger:      zap.NewNop(),
 		cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, EnableIncrementalRead: true, FingerprintSize: fpSize},
 		azureClient: mc, checkpoint: cp,
-		consumer: blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()),
-		mut:      &sync.Mutex{}, wg: &sync.WaitGroup{},
+		mut: &sync.Mutex{}, wg: &sync.WaitGroup{},
 	}
+	r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()))
 	processed, err := r.processBlobIncremental(context.Background(), &azureblob.BlobInfo{Name: "b.json", Size: int64(len(replacement)), LastModified: time.Unix(200, 0)})
 	require.NoError(t, err)
 	require.True(t, processed, "the shorter replacement is re-read from 0, not skipped")
@@ -3489,9 +3492,9 @@ func TestPollingReceiver_processBlobIncremental_FingerprintGrowsOnStaleHead(t *t
 		logger:      zap.NewNop(),
 		cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, EnableIncrementalRead: true},
 		azureClient: mc, checkpoint: cp,
-		consumer: blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()),
-		mut:      &sync.Mutex{}, wg: &sync.WaitGroup{},
+		mut: &sync.Mutex{}, wg: &sync.WaitGroup{},
 	}
+	r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()))
 	processed, err := r.processBlobIncremental(context.Background(), &azureblob.BlobInfo{Name: "b.json", Size: 29, LastModified: time.Unix(200, 0)})
 	require.NoError(t, err)
 	require.True(t, processed, "the appended record is emitted")
@@ -3635,7 +3638,7 @@ func TestPollingReceiver_processBlobWholeTracked_PermanentDownloadQuarantines(t 
 	}
 	t.Run("permanent download error quarantines", func(t *testing.T) {
 		r, mc := newR()
-		mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "b.json.gz").Return(nil, permErr)
+		mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "b.json.gz", mock.Anything).Return(nil, permErr)
 		processed, err := r.processBlobWholeTracked(context.Background(), &azureblob.BlobInfo{Name: "b.json.gz", LastModified: lm})
 		require.NoError(t, err)
 		require.False(t, processed)
@@ -3644,7 +3647,7 @@ func TestPollingReceiver_processBlobWholeTracked_PermanentDownloadQuarantines(t 
 	})
 	t.Run("transient download error is retried", func(t *testing.T) {
 		r, mc := newR()
-		mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "b.json.gz").Return(nil, transientErr)
+		mc.EXPECT().DownloadBlobStream(mock.Anything, "c", "b.json.gz", mock.Anything).Return(nil, transientErr)
 		processed, err := r.processBlobWholeTracked(context.Background(), &azureblob.BlobInfo{Name: "b.json.gz", LastModified: lm})
 		require.Error(t, err)
 		require.False(t, processed)
@@ -3818,10 +3821,10 @@ func TestPollingReceiver_processBlobIncremental_FingerprintGrows(t *testing.T) {
 		cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, EnableIncrementalRead: true},
 		azureClient: mockClient,
 		checkpoint:  checkpoint,
-		consumer:    blobconsume.NewRecordsJSONLogsConsumer(new(consumertest.LogsSink), zap.NewNop()),
 		mut:         &sync.Mutex{},
 		wg:          &sync.WaitGroup{},
 	}
+	r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(new(consumertest.LogsSink), zap.NewNop()))
 	blob := func() *azureblob.BlobInfo {
 		mu.Lock()
 		defer mu.Unlock()
@@ -3857,10 +3860,10 @@ func TestPollingReceiver_processBlobIncremental_ConfiguredFingerprintSize(t *tes
 		cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, EnableIncrementalRead: true, FingerprintSize: 64},
 		azureClient: mc,
 		checkpoint:  cp,
-		consumer:    blobconsume.NewRecordsJSONLogsConsumer(new(consumertest.LogsSink), zap.NewNop()),
 		mut:         &sync.Mutex{},
 		wg:          &sync.WaitGroup{},
 	}
+	r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(new(consumertest.LogsSink), zap.NewNop()))
 	require.NoError(t, procErr(r.processBlobIncremental(context.Background(), &azureblob.BlobInfo{Name: "b.json", Size: 29, LastModified: time.Unix(200, 0)})))
 	mc.AssertExpectations(t) // the identity read used the configured count 64
 }
@@ -3879,10 +3882,10 @@ func TestPollingReceiver_processBlobIncremental_AssumeAppendOnly(t *testing.T) {
 		cfg:         &Config{Container: "c", BlobFormat: BlobFormatRecordsJSON, EnableIncrementalRead: true, AssumeAppendOnly: true},
 		azureClient: mc,
 		checkpoint:  cp,
-		consumer:    blobconsume.NewRecordsJSONLogsConsumer(new(consumertest.LogsSink), zap.NewNop()),
 		mut:         &sync.Mutex{},
 		wg:          &sync.WaitGroup{},
 	}
+	r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(new(consumertest.LogsSink), zap.NewNop()))
 	require.NoError(t, procErr(r.processBlobIncremental(context.Background(), &azureblob.BlobInfo{Name: "b.json", Size: 29, LastModified: time.Unix(200, 0)})))
 	mc.AssertExpectations(t)
 	prog, _ := cp.ProgressFor("b.json")
@@ -4049,7 +4052,7 @@ func TestPollingReceiver_processBlobs_routesGzAndIncremental(t *testing.T) {
 	mockClient := new(azureblob.MockBlobClient)
 	now := time.Now().UTC()
 	gz := gzipBytes(t, []byte(`{"records":[{"a":1}]}`))
-	mockClient.EXPECT().DownloadBlobStream(mock.Anything, "c", "b.json.gz").Return(gz, nil)
+	mockClient.EXPECT().DownloadBlobStream(mock.Anything, "c", "b.json.gz", mock.Anything).Return(gz, nil)
 	mockClient.EXPECT().DownloadBlobRange(mock.Anything, "c", "b.json", mock.Anything, mock.Anything).
 		Return([]byte(`{"records":[{"z":9}]}`), -1, nil)
 
@@ -4059,10 +4062,10 @@ func TestPollingReceiver_processBlobs_routesGzAndIncremental(t *testing.T) {
 		azureClient:        mockClient,
 		checkpoint:         NewPollingCheckpoint(),
 		supportedTelemetry: pipeline.SignalLogs,
-		consumer:           blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()),
 		mut:                &sync.Mutex{},
 		wg:                 &sync.WaitGroup{},
 	}
+	r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()))
 	blobs := []*azureblob.BlobInfo{
 		{Name: "b.json.gz", Size: int64(len(gz)), LastModified: now},
 		{Name: "b.json", Size: 21, LastModified: now},
@@ -4138,7 +4141,7 @@ func TestPollingReceiver_processBlobs_flagOffUsesWholePath(t *testing.T) {
 	sink := new(consumertest.LogsSink)
 	mockClient := new(azureblob.MockBlobClient)
 	now := time.Now().UTC()
-	mockClient.EXPECT().DownloadBlobStream(mock.Anything, "c", "b.json").
+	mockClient.EXPECT().DownloadBlobStream(mock.Anything, "c", "b.json", mock.Anything).
 		Return([]byte(`{"records":[{"a":1},{"b":2}]}`), nil)
 	mockClient.EXPECT().DeleteBlob(mock.Anything, "c", "b.json").Return(nil).Maybe()
 
@@ -4148,10 +4151,10 @@ func TestPollingReceiver_processBlobs_flagOffUsesWholePath(t *testing.T) {
 		azureClient:        mockClient,
 		checkpoint:         NewPollingCheckpoint(),
 		supportedTelemetry: pipeline.SignalLogs,
-		consumer:           blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()),
 		mut:                &sync.Mutex{},
 		wg:                 &sync.WaitGroup{},
 	}
+	r.withConsumer(blobconsume.NewRecordsJSONLogsConsumer(sink, zap.NewNop()))
 	blobs := []*azureblob.BlobInfo{{Name: "b.json", Size: 29, LastModified: now}}
 	processed, _, _ := r.processBlobs(context.Background(), blobs, now.Add(-time.Hour), now.Add(time.Hour))
 	require.Equal(t, 1, processed)
