@@ -1,7 +1,0 @@
-change_logs: []
-change_type: enhancement
-component: pkg/version
-note: Remove the pkg/version module. Components read the collector version from component.BuildInfo, and collectors stamp it with -X main.version, main.gitHash and main.date. Published pkg/version tags stay available from the Go module proxy.
-issues: [77]
-jira: BP-1667
-subtext:
