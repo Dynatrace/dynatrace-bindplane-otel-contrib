@@ -354,7 +354,6 @@ replaces:
   - github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/osinfo => ../../pkg/osinfo
   - github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/puppetdbsource => ../../pkg/puppetdbsource
   - github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/snapshot => ../../pkg/snapshot
-  - github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/version => ../../pkg/version
 
   # Pinning replaces preserved from the legacy top-level go.mod.
   # These are not local-dev replaces — they're version pins / fork redirects

@@ -75,16 +75,12 @@ AGENT_BUILD_TAGS = embed_library
 #   main.*          version/gitHash/date variables in the opamp connection
 #                   extension's cmd/main/main.go (copied to build/dbdot/main.go);
 #                   `-v` and the collector's reported version read them.
-#   pkg/version.*   the same values for contrib components that read pkg/version.
 #   opamp ext pkgs  the DBDOT identity: agent name/description, package name and
 #                   stderr log file name.
 AGENT_LDFLAGS = -s -w \
 	-X main.version=$(VERSION) \
 	-X main.gitHash=$(GIT_HASH) \
 	-X main.date=$(BUILD_DATE) \
-	-X github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/version.version=$(VERSION) \
-	-X github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/version.gitHash=$(GIT_HASH) \
-	-X github.com/dynatrace/dynatrace-bindplane-otel-contrib/pkg/version.date=$(BUILD_DATE) \
 	-X $(OPAMP_EXT_COLLECTOR_PKG).buildName=$(AGENT_NAME) \
 	-X '$(OPAMP_EXT_COLLECTOR_PKG).buildDescription=$(AGENT_DESCRIPTION)' \
 	-X $(OPAMP_EXT_PACKAGESTATE_PKG).collectorPackageName=$(PRODUCT_NAME) \
