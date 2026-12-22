@@ -476,6 +476,77 @@ func TestRESTAPILogsReceiver_StartShutdown(t *testing.T) {
 	require.Greater(t, len(sink.AllLogs()), 0)
 }
 
+// TestStart_DoesNotBlockOnFirstPoll checks that Start returns while the first
+// poll is still in flight, that the first poll is sent right away rather than
+// after the poll interval, and that Shutdown cancels it. A first poll that runs
+// inside Start holds up the whole collector's startup until the backlog is read.
+func TestStart_DoesNotBlockOnFirstPoll(t *testing.T) {
+	requested := make(chan struct{}, 1)
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case requested <- struct{}{}:
+		default:
+		}
+		// Hold the response until the test releases it or the client gives up.
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]map[string]any{{"id": "1"}})
+	}))
+	defer server.Close()
+	defer close(release)
+
+	cfg := &Config{
+		URL:      server.URL,
+		AuthMode: authModeNone,
+		Pagination: PaginationConfig{
+			Mode: paginationModeNone,
+		},
+		// Far longer than the test: any request seen must be the immediate first poll.
+		MinPollInterval: time.Hour,
+		MaxPollInterval: time.Hour,
+	}
+
+	sink := new(consumertest.LogsSink)
+	rcvr, err := newRESTAPILogsReceiver(receivertest.NewNopSettings(metadata.Type), cfg, sink)
+	require.NoError(t, err)
+
+	startReturned := make(chan error, 1)
+	go func() {
+		startReturned <- rcvr.Start(context.Background(), componenttest.NewNopHost())
+	}()
+
+	select {
+	case err := <-startReturned:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start blocked on the first poll")
+	}
+
+	select {
+	case <-requested:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first poll was not sent right after Start")
+	}
+
+	// The first poll is still waiting on the server; Shutdown must cancel it.
+	shutdownReturned := make(chan error, 1)
+	go func() {
+		shutdownReturned <- rcvr.Shutdown(context.Background())
+	}()
+	select {
+	case err := <-shutdownReturned:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Shutdown did not cancel the in-flight first poll")
+	}
+	require.Empty(t, sink.AllLogs())
+}
+
 func TestRESTAPIMetricsReceiver_StartShutdown(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		response := []map[string]any{

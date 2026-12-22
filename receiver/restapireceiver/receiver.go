@@ -641,24 +641,26 @@ func (b *baseReceiver) startBase(ctx context.Context, host component.Host) error
 	return b.startPolling(cancelCtx)
 }
 
-// startPolling starts the polling goroutine.
+// startPolling starts the polling goroutine and returns without waiting for
+// any poll. The goroutine polls once right away, then on the adaptive timer.
 func (b *baseReceiver) startPolling(ctx context.Context) error {
 	// Initialize with minimum poll interval for responsive startup
 	b.currentPollInterval = b.cfg.MinPollInterval
 
-	// Run immediately on startup
-	result, err := b.poll(ctx)
-	if err != nil {
-		b.logger.Error("error on initial poll", zap.Error(err))
-		// Continue with periodic polling even if initial poll fails
-	}
-	b.adjustPollInterval(result)
-
-	// Start periodic polling with adaptive timer
-	timer := time.NewTimer(b.currentPollInterval)
 	b.wg.Add(1)
 	go func() {
 		defer b.wg.Done()
+
+		// Poll immediately rather than waiting out the first interval.
+		result, err := b.poll(ctx)
+		if err != nil {
+			b.logger.Error("error on initial poll", zap.Error(err))
+			// Continue with periodic polling even if initial poll fails
+		}
+		b.adjustPollInterval(result)
+
+		// Continue polling on the adaptive timer
+		timer := time.NewTimer(b.currentPollInterval)
 		defer timer.Stop()
 		for {
 			select {
