@@ -1072,6 +1072,29 @@ func TestGatewayUpstreamReconnection(t *testing.T) {
 	require.Equal(t, uint64(99), resp.GetCapabilities())
 }
 
+func TestGatewayReconnectedUpstreamGetsAgents(t *testing.T) {
+	t.Parallel()
+
+	h := newGatewayTestHarness(t, 2)
+
+	connectionOf := func(agent *testAgent) string {
+		agent.Send()
+		return h.upstream.WaitForAgentMessage(t, agent.ID(), 5*time.Second).ConnectionID
+	}
+
+	lost := connectionOf(h.NewAgent(t))
+	require.NotEqual(t, lost, connectionOf(h.NewAgent(t)))
+
+	h.CloseUpstreamConnection(t, lost)
+	conn, ok := h.gateway.client.upstreamConnections.get(lost)
+	require.True(t, ok)
+	require.Eventually(t, func() bool {
+		return conn.isConnected() && conn.downstreamCount() == 0
+	}, 10*time.Second, 10*time.Millisecond, "reconnected upstream still counts its closed downstream connections")
+
+	require.Equal(t, lost, connectionOf(h.NewAgent(t)))
+}
+
 func TestGatewayDownstreamSendFailureDoesNotKillUpstream(t *testing.T) {
 	t.Parallel()
 

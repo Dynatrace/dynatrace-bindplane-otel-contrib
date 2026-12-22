@@ -67,11 +67,15 @@ func (a *connectionAssignments) assignedUpstreamConnection(downstreamConnectionI
 func (a *connectionAssignments) removeDownstreamConnectionIDs(upstreamConnectionID string) []string {
 	a.mtx.Lock()
 	defer a.mtx.Unlock()
+	conn, connExists := a.connections.get(upstreamConnectionID)
 	ids := []string{}
 	for down, up := range a.downstreamToUpstream {
 		if up == upstreamConnectionID {
 			delete(a.downstreamToUpstream, down)
 			ids = append(ids, down)
+			if connExists {
+				conn.decrementDownstreamCount()
+			}
 		}
 	}
 	return ids
