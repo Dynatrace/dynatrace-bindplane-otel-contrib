@@ -123,6 +123,7 @@ func TestRemoveDownstreamConnectionIDs(t *testing.T) {
 	removed := a.removeDownstreamConnectionIDs("u-0")
 	assert.Len(t, removed, 2)
 	assert.ElementsMatch(t, []string{"d-1", "d-2"}, removed)
+	assert.Equal(t, 0, u0.downstreamCount(), "count should be decremented")
 
 	// assignments should be gone, so new call should reassign
 	conn, ok := a.assignedUpstreamConnection("d-1")
